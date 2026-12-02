@@ -7,6 +7,7 @@ import uuid
 import asyncio
 import time
 from datetime import date, datetime, timezone, timedelta
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from supabase import create_client, Client, ClientOptions
 from services.supabase_http import SupabaseReadRetryClient
@@ -1780,9 +1781,50 @@ def _invupos_sale_is_cancelled(row: Dict[str, Any]) -> bool:
     return False
 
 
+def _normalize_invupos_order(row: Dict[str, Any], data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    status = row.get("status")
+    status_id = str(status.get("id")) if isinstance(status, dict) else ""
+    if status_id not in {"1", "2"}:
+        return None
+
+    items = row.get("items")
+    if not isinstance(items, list) or not items:
+        return None
+
+    try:
+        closed_at = datetime.fromtimestamp(int(data["fecha_cierre"]), tz=_worker_timezone())
+        gross, tax, net = (
+            sum(Decimal(str(item["compute"][field])) for item in items)
+            for field in ("subtotalWithDiscounts", "taxes", "total")
+        )
+    except (KeyError, TypeError, ValueError, OverflowError, OSError, InvalidOperation):
+        return None
+    if not all(amount.is_finite() for amount in (gross, tax, net)):
+        return None
+
+    invoice = str(data.get("numero_factura") or "").strip()
+    return {
+        "id": row.get("id") or data.get("id"),
+        "fecha_venta": closed_at.isoformat(),
+        "numero_factura": invoice,
+        "total_bruto": gross,
+        "total_impuestos": tax,
+        "total_neto": net,
+        "comprobante": invoice,
+        "status": status,
+    }
+
+
 def _map_invupos_sale(config: Dict[str, Any], row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if _invupos_sale_is_cancelled(row):
         return None
+
+    data = row.get("data")
+    if isinstance(data, dict) and "fecha_cierre" in data and "items" in row:
+        normalized_order = _normalize_invupos_order(row, data)
+        if normalized_order is None:
+            return None
+        row = normalized_order
 
     raw_date = _invupos_value(
         row,
@@ -1882,6 +1924,13 @@ def _map_invupos_sale(config: Dict[str, Any], row: Dict[str, Any]) -> Optional[D
         return None
 
     comprobante = _invupos_value(row, "ncf", "comprobante", "fiscal_number", "fiscalNumber")
+    status = row.get("status")
+    if (isinstance(status, dict) and str(status.get("id")) == "2") or invoice_text.upper().startswith("E34"):
+        total_net = -abs(total_net)
+        gross = -abs(gross)
+        if tax is not None:
+            tax = -abs(tax)
+
     raw_time = _invupos_value(
         row,
         "hora_transaccion",

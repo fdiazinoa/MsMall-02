@@ -83,6 +83,58 @@ def test_invupos_uses_order_as_invoice_fallback_and_ignores_cancelled_sales():
     assert worker._map_invupos_sale(_config(), cancelled) is None
 
 
+def test_invupos_view_all_uses_close_date_and_item_totals():
+    order = {
+        "id": "77",
+        "status": {"id": 1, "descripcion": "Cerrada"},
+        "data": {
+            "fecha_cita": "1795456800",
+            "fecha_cierre": "1795489200",
+            "numero_factura": "E320000000077",
+        },
+        "items": [
+            {"compute": {"subtotalWithDiscounts": 500, "taxes": 90, "total": 590}},
+            {"compute": {"subtotalWithDiscounts": 240, "taxes": 43.2, "total": 283.2}},
+        ],
+        "pagos": [{"monto": 900}],
+    }
+
+    assert worker._map_invupos_sale(_config(), order) == {
+        "local_id": "local-food-shack",
+        "mall_id": "mall-santiago-center",
+        "fecha": "2026-11-23",
+        "hora_transaccion": "23:00:00",
+        "factura_no": "E320000000077",
+        "comprobante": "E320000000077",
+        "total_bruto": 740.0,
+        "total_impuestos": 133.2,
+        "total_neto": 873.2,
+    }
+    order["data"]["numero_factura"] = None
+    assert worker._map_invupos_sale(_config(), order)["factura_no"] == "INVUPOS-77"
+
+    order["status"] = {"id": 3, "descripcion": "Eliminada"}
+    assert worker._map_invupos_sale(_config(), order) is None
+
+
+def test_invupos_view_all_credit_note_keeps_negative_amounts():
+    order = {
+        "id": "78",
+        "status": {"id": "2", "descripcion": "Nota de Credito"},
+        "data": {"fecha_cierre": "1795489200", "numero_factura": "E340000000078"},
+    }
+
+    for sign in (1, -1):
+        order["items"] = [
+            {"compute": {"subtotalWithDiscounts": sign * 850, "taxes": sign * 153, "total": sign * 1003}},
+        ]
+        mapped = worker._map_invupos_sale(_config(), order)
+        assert mapped["comprobante"] == "E340000000078"
+        assert mapped["total_bruto"] == -850
+        assert mapped["total_impuestos"] == -153
+        assert mapped["total_neto"] == -1003
+
+
 def test_invupos_provider_routes_through_dedicated_import(monkeypatch):
     received = []
     monkeypatch.setattr(

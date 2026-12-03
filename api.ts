@@ -13,6 +13,10 @@ if (!supabase) {
 }
 
 const BASE_URL = '/api/v1';
+export interface InvuPOSPreview {
+  count: number;
+  rows: { fecha: string; factura_no: string; total_neto: number }[];
+}
 export interface SQLBackupScheduleState {
   schedule: { enabled: boolean; run_hour: number; next_run_at: string; last_error: string | null } | null;
   artifacts: { id: string; mode: 'base' | 'differential'; base_id: string | null; scheduled_day: string; bytes: number; status: string; error: string | null; created_at: string; expires_at: string }[];
@@ -1596,7 +1600,7 @@ export const ApiService = {
     };
   },
 
-  async testConnection(config: Partial<ImportConfig>, password?: string, token?: string): Promise<{ success: boolean, message: string }> {
+  async testConnection(config: Partial<ImportConfig>, password?: string, token?: string): Promise<{ success: boolean; message: string; preview?: InvuPOSPreview }> {
     const requestBody = JSON.stringify({
       local_id: config.id || null,
       protocolo: config.protocolo,
@@ -1605,7 +1609,10 @@ export const ApiService = {
       usuario: config.usuario?.trim(),
       password,
       ruta: config.ruta_remota || '.',
-      provider: config.constants?.provider || ''
+      provider: config.constants?.provider || '',
+      invupos_date_mode: config.constants?._invupos_date_mode,
+      invupos_start_date: config.constants?._invupos_start_date,
+      invupos_end_date: config.constants?._invupos_end_date
     });
     const bases = getApiBaseUrls();
     const orderedBases = typeof window !== 'undefined' && window.location.hostname.endsWith('vercel.app')
@@ -1637,7 +1644,8 @@ export const ApiService = {
         }
         return {
           success: data.status === 'success',
-          message: data.message || (data.status === 'success' ? 'Conexión exitosa' : 'La conexión remota falló sin detalle.')
+          message: data.message || (data.status === 'success' ? 'Conexión exitosa' : 'La conexión remota falló sin detalle.'),
+          ...(data.preview && { preview: data.preview })
         };
       } catch (error: any) {
         const isTimeout = error?.name === 'AbortError' || String(error?.message || '').includes('aborted');

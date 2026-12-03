@@ -1745,6 +1745,9 @@ class RemoteRequest(BaseModel):
     has_header: Optional[bool] = None
     data_start_row: Optional[int] = None
     provider: Optional[str] = None
+    invupos_date_mode: Optional[str] = None
+    invupos_start_date: Optional[str] = None
+    invupos_end_date: Optional[str] = None
 
 class RemoteConnectionCreateRequest(BaseModel):
     mall_id: str
@@ -2832,7 +2835,17 @@ def _test_remote_connection_sync(
             provider = api_provider_name(api_config)
             if provider == "invupos":
                 rows, _, _ = fetch_invupos_sales(api_config)
-            elif provider == "ventas_plazas":
+                sample = sorted(rows, key=lambda row: (row["fecha"], row.get("hora_transaccion") or ""), reverse=True)[:10]
+                preview_fields = ("fecha", "factura_no", "total_neto")
+                return {
+                    "status": "success",
+                    "message": f"Consulta de InvuPOS completada ({len(rows)} registro(s)).",
+                    "preview": {
+                        "count": len(rows),
+                        "rows": [{field: row[field] for field in preview_fields} for row in sample],
+                    },
+                }
+            if provider == "ventas_plazas":
                 rows, _ = fetch_ventas_plazas_sales(api_config)
             elif provider == "cookieontop":
                 rows, _ = fetch_cookieontop_sales(api_config)
@@ -2842,9 +2855,7 @@ def _test_remote_connection_sync(
                 rows, _ = fetch_studio_g_sales(api_config)
             duration = time.time() - start_time
             provider_label = (
-                "InvuPOS"
-                if provider == "invupos"
-                else "Ventas Plazas" if provider == "ventas_plazas"
+                "Ventas Plazas" if provider == "ventas_plazas"
                 else "CookieOnTop" if provider == "cookieontop"
                 else "Bundaberg" if provider == "bundaberg" else "Studio G"
             )
@@ -2924,6 +2935,9 @@ def _api_config_from_remote_request(
             "constants_config": {
                 "provider": "invupos",
                 "_invupos_route": req.ruta or "citas/viewAll",
+                "_invupos_date_mode": req.invupos_date_mode,
+                "_invupos_start_date": req.invupos_start_date,
+                "_invupos_end_date": req.invupos_end_date,
             },
         }
     if provider == "cookieontop" or req.host.rstrip("/") in {"https://api.citrus.com.do/cookieontop", "https://api.citrus.com.do/cookieontop/ventas"}:

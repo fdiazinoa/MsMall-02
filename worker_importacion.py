@@ -1954,9 +1954,28 @@ def _map_invupos_sale(config: Dict[str, Any], row: Dict[str, Any]) -> Optional[D
     return {key: value for key, value in payload.items() if value not in (None, "")}
 
 
+def _invupos_date_range(constants: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    mode = constants.get("_invupos_date_mode") or "all"
+    if mode == "all":
+        return None, None
+    if mode in {"today", "yesterday", "current_month", "last_30_days"}:
+        return _studio_g_date_range({"constants_config": {"_studio_g_date_mode": mode}})
+    if mode == "custom":
+        try:
+            start = date.fromisoformat(constants.get("_invupos_start_date") or "")
+            end = date.fromisoformat(constants.get("_invupos_end_date") or "")
+        except (TypeError, ValueError):
+            raise ValueError("Selecciona una fecha de inicio y una fecha de fin válidas para InvuPOS.") from None
+        if start > end:
+            raise ValueError("La fecha de inicio de InvuPOS no puede ser posterior a la fecha de fin.")
+        return start.isoformat(), end.isoformat()
+    raise ValueError("Período de InvuPOS inválido.")
+
+
 def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str, int]:
     normalized = _normalize_worker_import_config(config)
     constants = _webservice_constants(normalized)
+    start, end = _invupos_date_range(constants)
     api_key = str(
         _webservice_config_value(
             normalized,
@@ -2009,7 +2028,10 @@ def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], s
         for mapped in [_map_invupos_sale(normalized, record)]
         if mapped
     ]
-    return rows, "InvuPOS citas/viewAll", len(records) - len(rows)
+    rejected = len(records) - len(rows)
+    if start is not None and end is not None:
+        rows = [row for row in rows if start <= row["fecha"] <= end]
+    return rows, "InvuPOS citas/viewAll", rejected
 
 
 def _api_json_request(

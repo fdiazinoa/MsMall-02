@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '../context/AuthProvider';
-import { ApiService } from '../api';
+import { ApiService, type InvuPOSPreview } from '../api';
 // Fix: Import types from '../types' instead of '../api'
 import { ImportConfig, ImportProtocol, LoadLogEntry, RemoteConnection, SecurityExporterWebserviceConfig } from '../types';
 import {
@@ -52,6 +52,10 @@ const specialCharsToRemoveKey = '_special_chars_to_remove';
 const studioGDateModeKey = '_studio_g_date_mode';
 const studioGStartDateKey = '_studio_g_fecha_inicio';
 const studioGEndDateKey = '_studio_g_fecha_fin';
+const invuposDateModeKey = '_invupos_date_mode';
+const invuposStartDateKey = '_invupos_start_date';
+const invuposEndDateKey = '_invupos_end_date';
+const invuposCurrency = new Intl.NumberFormat('es-DO', { style: 'currency', currency: 'DOP' });
 const webserviceDateModeKey = '_webservice_date_mode';
 const webserviceStartDateKey = '_webservice_start_date';
 const webserviceEndDateKey = '_webservice_end_date';
@@ -157,6 +161,20 @@ const studioGDateModes = [
   { id: 'last_30_days', label: 'Últimos 30 días' },
   { id: 'custom', label: 'Rango' }
 ] as const;
+
+const invuposDateModes = [{ id: 'all', label: 'Todas las fechas' }, ...studioGDateModes];
+
+const getInvuposRangeError = (config: ImportConfig) => {
+  if (config.protocolo !== 'API' || getApiProvider(config) !== 'invupos' || config.constants?.[invuposDateModeKey] !== 'custom') {
+    return null;
+  }
+  const start = config.constants?.[invuposStartDateKey];
+  const end = config.constants?.[invuposEndDateKey];
+  if (!start || !end || !isValidIsoCalendarDate(start) || !isValidIsoCalendarDate(end)) {
+    return 'Selecciona una fecha de inicio y una fecha de fin válidas.';
+  }
+  return start > end ? 'La fecha de inicio no puede ser posterior a la fecha de fin.' : null;
+};
 
 const webserviceDateModes = [
   { id: 'yesterday', label: 'Día anterior' },
@@ -290,6 +308,8 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
   const [configLoadError, setConfigLoadError] = useState<string | null>(null);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [testingConnection, setTestingConnection] = useState(false);
+  const [invuposPreview, setInvuposPreview] = useState<InvuPOSPreview | null>(null);
+  const previewVersion = useRef(0);
   const [showForm, setShowForm] = useState(false);
   const [activeStep, setActiveStep] = useState(1);
   const [tempPassword, setTempPassword] = useState('');
@@ -382,6 +402,16 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
 
   const [editingConfig, setEditingConfig] = useState<ImportConfig>(createDefaultImportConfig());
   const selectedApiProvider = getApiProvider(editingConfig);
+  const isInvuposApi = editingConfig.protocolo === 'API' && selectedApiProvider === 'invupos';
+  const apiDateModeKey = isInvuposApi ? invuposDateModeKey : studioGDateModeKey;
+  const apiStartDateKey = isInvuposApi ? invuposStartDateKey : studioGStartDateKey;
+  const apiEndDateKey = isInvuposApi ? invuposEndDateKey : studioGEndDateKey;
+  const apiDateMode = editingConfig.constants?.[apiDateModeKey] || (isInvuposApi ? 'all' : 'yesterday');
+
+  useEffect(() => {
+    previewVersion.current += 1;
+    setInvuposPreview(null);
+  }, [editingConfig, tempPassword]);
   const isSubaWebservice = isSubaWebserviceConfig(editingConfig);
   const isMalalaWebservice = isMalalaWebserviceConfig(editingConfig);
   const hasWebserviceDateRange = isSubaWebservice || isMalalaWebservice;
@@ -943,6 +973,13 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
 
   const handleTestConnection = async () => {
     if (testingConnection) return;
+    const rangeError = getInvuposRangeError(editingConfig);
+    if (rangeError) {
+      alert(rangeError);
+      return;
+    }
+    const currentPreview = previewVersion.current;
+    setInvuposPreview(null);
     if (editingConfig.protocolo === 'API' && selectedApiProvider === 'ventas_plazas') {
       if (!editingConfig.host.trim()) {
         alert('Indica el endpoint del proveedor API.');
@@ -964,7 +1001,13 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
         ? { ...editingConfig, constants: { ...editingConfig.constants, provider: selectedApiProvider } }
         : editingConfig;
       const result = await ApiService.testConnection(testConfig, tempPassword, authToken);
-      console.log("Resultado prueba recibida:", result);
+      if (isInvuposApi) {
+        if (previewVersion.current !== currentPreview) return;
+        if (result.success && result.preview) {
+          setInvuposPreview(result.preview);
+          return;
+        }
+      }
       alert(result.message);
     } catch (error: any) {
       console.error("Error en handleTestConnection:", error);
@@ -1082,7 +1125,12 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
       }
     }
 
-    if (editingConfig.protocolo === 'API' && editingConfig.constants?.[studioGDateModeKey] === 'custom') {
+    const invuposRangeError = getInvuposRangeError(editingConfig);
+    if (invuposRangeError) {
+      alert(invuposRangeError);
+      return;
+    }
+    if (editingConfig.protocolo === 'API' && !isInvuposApi && apiDateMode === 'custom') {
       const startDate = editingConfig.constants?.[studioGStartDateKey];
       const endDate = editingConfig.constants?.[studioGEndDateKey];
       if (!startDate || !endDate) {
@@ -1305,7 +1353,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
       alert('Selecciona el local existente antes de procesar el WebService.');
       return;
     }
-    const rangeError = getWebserviceRangeValidationError(editingConfig);
+    const rangeError = getInvuposRangeError(editingConfig) || getWebserviceRangeValidationError(editingConfig);
     if (rangeError) {
       alert(rangeError);
       return;
@@ -2460,26 +2508,29 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                           onChange={e => setEditingConfig({ ...editingConfig, ruta_remota: e.target.value })}
                         />
                       </div>
-                      {selectedApiProvider !== 'invupos' && <div className="rounded-2xl border border-cyan-100 bg-cyan-50/70 p-4 space-y-4">
+                      <div className="rounded-2xl border border-cyan-100 bg-cyan-50/70 p-4 space-y-4">
                         <div>
                           <p className="text-[10px] font-black uppercase tracking-widest text-cyan-700">Periodo de consulta API</p>
                           <p className="text-xs text-cyan-700 mt-1">
-                            Define qué fechas pedirá {selectedApiProvider === 'ventas_plazas' ? 'Ventas Plazas' : selectedApiProvider === 'cookieontop' ? 'CookieOnTop' : selectedApiProvider === 'bundaberg' ? 'Bundaberg' : 'Studio G'} al procesar esta conexión.
+                            {isInvuposApi
+                              ? 'MsMall filtra los registros recibidos de InvuPOS por fecha de cierre.'
+                              : `Define qué fechas pedirá ${selectedApiProvider === 'ventas_plazas' ? 'Ventas Plazas' : selectedApiProvider === 'cookieontop' ? 'CookieOnTop' : selectedApiProvider === 'bundaberg' ? 'Bundaberg' : 'Studio G'} al procesar esta conexión.`}
                           </p>
                         </div>
                         <div className="grid grid-cols-2 gap-2">
-                          {studioGDateModes.map((mode) => (
+                          {(isInvuposApi ? invuposDateModes : studioGDateModes).map((mode) => (
                             <button
                               key={mode.id}
                               type="button"
+                              aria-pressed={apiDateMode === mode.id}
                               onClick={() => setEditingConfig({
                                 ...editingConfig,
                                 constants: {
                                   ...editingConfig.constants,
-                                  [studioGDateModeKey]: mode.id
+                                  [apiDateModeKey]: mode.id
                                 }
                               })}
-                              className={`px-3 py-2 rounded-xl border text-xs font-bold transition-all text-left ${((editingConfig.constants?.[studioGDateModeKey] || 'yesterday') === mode.id)
+                              className={`px-3 py-2 rounded-xl border text-xs font-bold transition-all text-left ${(apiDateMode === mode.id)
                                 ? 'border-cyan-500 bg-white text-cyan-700 shadow-sm'
                                 : 'border-cyan-100 bg-white/70 text-slate-500 hover:bg-white'
                               }`}
@@ -2488,18 +2539,18 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                             </button>
                           ))}
                         </div>
-                        {(editingConfig.constants?.[studioGDateModeKey] || 'yesterday') === 'custom' && (
+                        {apiDateMode === 'custom' && (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                             <label className="text-xs font-bold text-slate-600 flex flex-col gap-1">
                               Fecha inicio
                               <input
                                 type="date"
                                 className="px-3 py-2 rounded-xl border border-cyan-100 bg-white outline-none"
-                                value={editingConfig.constants?.[studioGStartDateKey] || ''}
-                                max={editingConfig.constants?.[studioGEndDateKey] || undefined}
+                                value={editingConfig.constants?.[apiStartDateKey] || ''}
+                                max={editingConfig.constants?.[apiEndDateKey] || undefined}
                                 onChange={e => setEditingConfig({
                                   ...editingConfig,
-                                  constants: { ...editingConfig.constants, [studioGStartDateKey]: e.target.value }
+                                  constants: { ...editingConfig.constants, [apiStartDateKey]: e.target.value }
                                 })}
                               />
                             </label>
@@ -2508,17 +2559,17 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                               <input
                                 type="date"
                                 className="px-3 py-2 rounded-xl border border-cyan-100 bg-white outline-none"
-                                value={editingConfig.constants?.[studioGEndDateKey] || ''}
-                                min={editingConfig.constants?.[studioGStartDateKey] || undefined}
+                                value={editingConfig.constants?.[apiEndDateKey] || ''}
+                                min={editingConfig.constants?.[apiStartDateKey] || undefined}
                                 onChange={e => setEditingConfig({
                                   ...editingConfig,
-                                  constants: { ...editingConfig.constants, [studioGEndDateKey]: e.target.value }
+                                  constants: { ...editingConfig.constants, [apiEndDateKey]: e.target.value }
                                 })}
                               />
                             </label>
                           </div>
                         )}
-                      </div>}
+                      </div>
                     </>
                   )}
                   {hasWebserviceDateRange && (
@@ -2690,8 +2741,36 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                         className="w-full py-2.5 border-2 border-indigo-50 text-indigo-600 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-indigo-50 transition-colors disabled:opacity-50 shadow-sm"
                       >
                         {testingConnection ? <RefreshCw className="animate-spin" size={18} /> : <Play size={16} fill="currentColor" />}
-                        {testingConnection ? 'Verificando red...' : 'Probar Conexión'}
+                        {testingConnection ? 'Consultando...' : isInvuposApi ? 'Ver vista previa' : 'Probar Conexión'}
                       </button>
+
+                      {isInvuposApi && invuposPreview && (
+                        <section className="space-y-2 rounded-xl border border-slate-200 p-3 text-sm" aria-label="Vista previa de InvuPOS">
+                          <p className="font-semibold text-slate-700" role="status">
+                            {invuposPreview.count === 0
+                              ? 'InvuPOS respondió. No hay registros importables para el período seleccionado.'
+                              : `${invuposPreview.count} registros en el período${invuposPreview.count > invuposPreview.rows.length ? ` (muestra de ${invuposPreview.rows.length})` : ''}`}
+                          </p>
+                          {invuposPreview.rows.length > 0 && (
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left text-xs">
+                                <thead className="text-slate-600">
+                                  <tr><th className="p-2">Fecha</th><th className="p-2">Comprobante</th><th className="p-2 text-right">Neto</th></tr>
+                                </thead>
+                                <tbody>
+                                  {invuposPreview.rows.map((row, index) => (
+                                    <tr className="border-t border-slate-100" key={`${row.fecha}-${row.factura_no}-${index}`}>
+                                      <td className="whitespace-nowrap p-2">{row.fecha}</td>
+                                      <td className="p-2">{row.factura_no}</td>
+                                      <td className="whitespace-nowrap p-2 text-right tabular-nums">{invuposCurrency.format(row.total_neto)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </section>
+                      )}
 
                       {editingConfig.frecuencia === 'manual' && editingConfig.id && (
                         <button

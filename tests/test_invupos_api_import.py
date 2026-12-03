@@ -1,6 +1,13 @@
-import urllib.parse
+import asyncio
+import copy
 import json
+import urllib.parse
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
 
 import main
 import worker_importacion as worker
@@ -204,7 +211,7 @@ def test_empty_invupos_response_still_exposes_preview_fields(monkeypatch):
     assert analysis["suggested_mapping"]["factura_numero"]["confidence"] == 100
 
 
-def test_import_manager_exposes_invupos_without_date_controls():
+def test_import_manager_exposes_invupos_date_controls_and_preview():
     source = (Path(__file__).resolve().parents[1] / "components" / "ImportManager.tsx").read_text(
         encoding="utf-8"
     )
@@ -212,4 +219,117 @@ def test_import_manager_exposes_invupos_without_date_controls():
     assert '<option value="invupos">InvuPOS</option>' in source
     assert "https://api6.invupos.com/invuApiPos/index.php" in source
     assert "APIKEY de InvuPOS" in source
-    assert "selectedApiProvider !== 'invupos'" in source
+    assert "Todas las fechas" in source
+    assert "Ver vista previa" in source
+    assert "No hay registros importables para el período seleccionado" in source
+
+
+@pytest.fixture
+def invupos_orders(monkeypatch):
+    zone = ZoneInfo("America/Santo_Domingo")
+    rows = []
+    for order_id, day, status_id in [(1, 15, 1), (2, 16, 1), (3, 17, 2), (4, 17, 3), (5, 18, 1)]:
+        rows.append({
+            "id": order_id,
+            "status": {"id": status_id},
+            "data": {
+                "fecha_cita": str(int(datetime(2026, 11, 15, 22, tzinfo=zone).timestamp())),
+                "fecha_cierre": str(int(datetime(2026, 11, day, 23, tzinfo=zone).timestamp())),
+                "numero_factura": f"E{34 if status_id == 2 else 32}{order_id:010d}",
+            },
+            "items": [{"compute": {"subtotalWithDiscounts": 850, "taxes": 153, "total": 1003}}],
+        })
+
+    def request(method, url, **kwargs):
+        assert method == "GET"
+        assert urllib.parse.parse_qs(urllib.parse.urlsplit(url).query) == {"r": ["citas/viewAll"]}
+        return rows
+
+    monkeypatch.setattr(worker, "_worker_timezone", lambda: zone)
+    monkeypatch.setattr(worker, "_webservice_json_request", request)
+    return rows
+
+
+def test_invupos_import_filters_by_closing_date_before_inserting(monkeypatch, invupos_orders):
+    captured = []
+
+    def insert(config, rows):
+        captured.extend(rows)
+        return len(rows), 0
+
+    monkeypatch.setattr(worker, "_insert_studio_g_sales", insert)
+    monkeypatch.setattr(worker, "run_local_risk_analysis_if_possible", lambda *args, **kwargs: None)
+    config = _config()
+    config["constants_config"].update({
+        "_invupos_date_mode": "custom",
+        "_invupos_start_date": "2026-11-16",
+        "_invupos_end_date": "2026-11-17",
+    })
+
+    assert worker.process_invupos_api(config, write_load_log=False)["records_processed"] == 2
+    assert [(row["fecha"], row["total_neto"]) for row in captured] == [
+        ("2026-11-16", 1003), ("2026-11-17", -1003),
+    ]
+    rows, _, rejected = worker.fetch_invupos_sales(_config())
+    assert len(rows) == 4
+    assert rejected == 1
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("today", ("2026-12-03", "2026-12-03")),
+    ("yesterday", ("2026-12-02", "2026-12-02")),
+    ("current_month", ("2026-12-01", "2026-12-03")),
+    ("last_30_days", ("2026-11-04", "2026-12-03")),
+])
+def test_invupos_relative_periods_match_other_api_filters(monkeypatch, mode, expected):
+    monkeypatch.setattr(worker, "_now_local", lambda: datetime(2026, 12, 3))
+    assert worker._invupos_date_range({"_invupos_date_mode": mode}) == expected
+
+
+def test_invupos_remote_preview_shows_filtered_sample_and_empty_state(monkeypatch, invupos_orders):
+    for number in range(6, 16):
+        extra = copy.deepcopy(invupos_orders[1])
+        extra["data"]["numero_factura"] = f"E32{number:010d}"
+        invupos_orders.append(extra)
+    monkeypatch.setitem(main.app.dependency_overrides, main.require_it_or_admin_access, lambda: {})
+
+    def disallow_insert(*args, **kwargs):
+        pytest.fail("La vista previa intentó persistir ventas")
+
+    monkeypatch.setattr(worker, "_insert_studio_g_sales", disallow_insert)
+    params = {
+        "protocolo": "API",
+        "provider": "invupos",
+        "host": _config()["sftp_host"],
+        "password": "test-api-key",
+        "ruta": "citas/viewAll",
+        "invupos_date_mode": "custom",
+        "invupos_start_date": "2026-11-16",
+        "invupos_end_date": "2026-11-17",
+    }
+    async def preview():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post("/api/v1/remote/test", json=params)
+            assert response.status_code == 200
+            return response.json()
+
+    result = asyncio.run(preview())
+    assert result["status"] == "success"
+    assert result["preview"]["count"] == 12
+    assert len(result["preview"]["rows"]) == 10
+    assert result["preview"]["rows"][0] == {
+        "fecha": "2026-11-17", "factura_no": "E340000000003", "total_neto": -1003.0,
+    }
+    assert all(row["fecha"] in {"2026-11-16", "2026-11-17"} for row in result["preview"]["rows"])
+
+    params.update(invupos_start_date="2026-11-19", invupos_end_date="2026-11-19")
+    result = asyncio.run(preview())
+    assert result["status"] == "success"
+    assert result["preview"] == {"count": 0, "rows": []}
+
+    params.update(invupos_start_date="2026-11-20")
+    result = asyncio.run(preview())
+    assert result["status"] == "error"
+    assert "posterior" in result["message"]
+    assert "preview" not in result

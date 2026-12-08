@@ -162,8 +162,6 @@ const studioGDateModes = [
   { id: 'custom', label: 'Rango' }
 ] as const;
 
-const invuposDateModes = [{ id: 'all', label: 'Todas las fechas' }, ...studioGDateModes];
-
 const getInvuposRangeError = (config: ImportConfig) => {
   if (config.protocolo !== 'API' || getApiProvider(config) !== 'invupos' || config.constants?.[invuposDateModeKey] !== 'custom') {
     return null;
@@ -406,7 +404,10 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
   const apiDateModeKey = isInvuposApi ? invuposDateModeKey : studioGDateModeKey;
   const apiStartDateKey = isInvuposApi ? invuposStartDateKey : studioGStartDateKey;
   const apiEndDateKey = isInvuposApi ? invuposEndDateKey : studioGEndDateKey;
-  const apiDateMode = editingConfig.constants?.[apiDateModeKey] || (isInvuposApi ? 'all' : 'yesterday');
+  const configuredApiDateMode = editingConfig.constants?.[apiDateModeKey];
+  const apiDateMode = isInvuposApi && (!configuredApiDateMode || configuredApiDateMode === 'all')
+    ? 'today'
+    : configuredApiDateMode || 'yesterday';
 
   useEffect(() => {
     previewVersion.current += 1;
@@ -2513,12 +2514,12 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                           <p className="text-[10px] font-black uppercase tracking-widest text-cyan-700">Periodo de consulta API</p>
                           <p className="text-xs text-cyan-700 mt-1">
                             {isInvuposApi
-                              ? 'MsMall filtra los registros recibidos de InvuPOS por fecha de cierre.'
+                              ? 'InvuPOS consulta el histórico por fecha de cierre. Los rangos de varios meses se consultan mes por mes.'
                               : `Define qué fechas pedirá ${selectedApiProvider === 'ventas_plazas' ? 'Ventas Plazas' : selectedApiProvider === 'cookieontop' ? 'CookieOnTop' : selectedApiProvider === 'bundaberg' ? 'Bundaberg' : 'Studio G'} al procesar esta conexión.`}
                           </p>
                         </div>
                         <div className="grid grid-cols-2 gap-2">
-                          {(isInvuposApi ? invuposDateModes : studioGDateModes).map((mode) => (
+                          {studioGDateModes.map((mode) => (
                             <button
                               key={mode.id}
                               type="button"

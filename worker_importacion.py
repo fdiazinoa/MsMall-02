@@ -6,7 +6,8 @@ import logging
 import uuid
 import asyncio
 import time
-from datetime import date, datetime, timezone, timedelta
+from calendar import monthrange
+from datetime import date, datetime, time as wall_time, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from supabase import create_client, Client, ClientOptions
@@ -24,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import certifi
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from services.big_data_analytics_service import BigDataAnalyticsService
 from services.big_data_sprint2_service import BigDataSprint2Service
 from services.connection_monitor_service import ConnectionMonitorService
@@ -1815,6 +1816,38 @@ def _normalize_invupos_order(row: Dict[str, Any], data: Dict[str, Any]) -> Optio
     }
 
 
+def _normalize_invupos_historical_order(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    state = _invupos_normalized_key(row.get("pagada"))
+    if state not in {"cerrada", "notacredito", "notadecredito"}:
+        return None
+    close_date = row.get("fecha_cierre_date")
+    if not close_date:
+        return None
+
+    try:
+        net = Decimal(str(row["total"]))
+        tax = Decimal(str(row["tax"]))
+        if not net.is_finite() or not tax.is_finite():
+            return None
+    except (KeyError, InvalidOperation):
+        return None
+
+    invoice = str(row.get("numero_factura") or "").strip()
+    order_number = str(row.get("num_cita") or "").strip()
+    is_credit = state != "cerrada" or order_number.upper().startswith("NC-")
+    return {
+        "id": row.get("id") or order_number,
+        "fecha_venta": close_date,
+        "hora_transaccion": row.get("hora_cierre"),
+        "numero_factura": invoice,
+        "comprobante": invoice,
+        "total_bruto": abs(net) - abs(tax) if is_credit else net - tax,
+        "total_impuestos": tax,
+        "total_neto": net,
+        "status": {"id": 2 if is_credit else 1},
+    }
+
+
 def _map_invupos_sale(config: Dict[str, Any], row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if _invupos_sale_is_cancelled(row):
         return None
@@ -1822,6 +1855,11 @@ def _map_invupos_sale(config: Dict[str, Any], row: Dict[str, Any]) -> Optional[D
     data = row.get("data")
     if isinstance(data, dict) and "fecha_cierre" in data and "items" in row:
         normalized_order = _normalize_invupos_order(row, data)
+        if normalized_order is None:
+            return None
+        row = normalized_order
+    elif "fecha_cierre_date" in row:
+        normalized_order = _normalize_invupos_historical_order(row)
         if normalized_order is None:
             return None
         row = normalized_order
@@ -1972,6 +2010,21 @@ def _invupos_date_range(constants: Dict[str, Any]) -> Tuple[Optional[str], Optio
     raise ValueError("Período de InvuPOS inválido.")
 
 
+def _invupos_historical_routes(start: str, end: str) -> Iterator[str]:
+    first_day = date.fromisoformat(start)
+    last_day = date.fromisoformat(end)
+    tz = _worker_timezone()
+    while first_day <= last_day:
+        month_end = first_day.replace(day=monthrange(first_day.year, first_day.month)[1])
+        batch_end = min(month_end, last_day)
+        start_epoch = int(datetime.combine(first_day, wall_time.min, tzinfo=tz).timestamp())
+        end_epoch = int(datetime.combine(batch_end, wall_time(23, 59, 59), tzinfo=tz).timestamp())
+        yield f"citas/ordenesAllAdv/fini/{start_epoch}/ffin/{end_epoch}/tipo/all/grouping/false"
+        if batch_end == last_day:
+            return
+        first_day = batch_end + timedelta(days=1)
+
+
 def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str, int]:
     normalized = _normalize_worker_import_config(config)
     constants = _webservice_constants(normalized)
@@ -2004,7 +2057,11 @@ def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], s
     ).strip()
     if not route or route == ".":
         route = "citas/viewAll"
-    request_url = _append_query_param(_api_base_url(normalized), "r", route)
+    historical = start is not None and end is not None and route.lower() in {"citas/viewall", "citas/ordenesalladv"}
+    routes = _invupos_historical_routes(start, end) if historical else (
+        "citas/viewAll" if route.lower() == "citas/ordenesalladv" else route,
+    )
+    base_url = _api_base_url(normalized)
     timeout = max(
         5,
         _webservice_int_value(
@@ -2015,13 +2072,20 @@ def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], s
             "timeout_seconds",
         ),
     )
-    payload = _webservice_json_request(
-        "GET",
-        request_url,
-        timeout_seconds=timeout,
-        headers={"APIKEY": api_key},
-    )
-    records = _extract_webservice_records(payload)
+    records = []
+    for request_route in routes:
+        payload = _webservice_json_request(
+            "GET",
+            _append_query_param(base_url, "r", request_route),
+            timeout_seconds=timeout,
+            headers={"APIKEY": api_key},
+        )
+        if historical:
+            if not isinstance(payload, dict) or payload.get("error") or not isinstance(payload.get("data"), list):
+                raise ValueError("InvuPOS no devolvió una lista válida de órdenes para el período histórico.")
+            records.extend(_first_list_of_records(payload["data"]))
+        else:
+            records.extend(_extract_webservice_records(payload))
     rows = [
         mapped
         for record in records
@@ -2031,7 +2095,8 @@ def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], s
     rejected = len(records) - len(rows)
     if start is not None and end is not None:
         rows = [row for row in rows if start <= row["fecha"] <= end]
-    return rows, "InvuPOS citas/viewAll", rejected
+    source = "citas/ordenesAllAdv" if historical else next(iter(routes))
+    return rows, f"InvuPOS {source}", rejected
 
 
 def _api_json_request(

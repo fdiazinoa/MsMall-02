@@ -219,7 +219,7 @@ def test_import_manager_exposes_invupos_date_controls_and_preview():
     assert '<option value="invupos">InvuPOS</option>' in source
     assert "https://api6.invupos.com/invuApiPos/index.php" in source
     assert "APIKEY de InvuPOS" in source
-    assert "Todas las fechas" in source
+    assert "los rangos de varios meses se consultan mes por mes." in source.lower()
     assert "Ver vista previa" in source
     assert "No hay registros importables para el período seleccionado" in source
 
@@ -242,8 +242,11 @@ def invupos_orders(monkeypatch):
 
     def request(method, url, **kwargs):
         assert method == "GET"
-        assert urllib.parse.parse_qs(urllib.parse.urlsplit(url).query) == {"r": ["citas/viewAll"]}
-        return rows
+        route = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["r"][0]
+        if route == "citas/viewAll":
+            return rows
+        assert route.startswith("citas/ordenesAllAdv/fini/")
+        return {"error": False, "data": rows}
 
     monkeypatch.setattr(worker, "_worker_timezone", lambda: zone)
     monkeypatch.setattr(worker, "_webservice_json_request", request)
@@ -333,3 +336,56 @@ def test_invupos_remote_preview_shows_filtered_sample_and_empty_state(monkeypatc
     assert result["status"] == "error"
     assert "posterior" in result["message"]
     assert "preview" not in result
+
+
+def test_invupos_history_requests_one_local_calendar_month_per_call(monkeypatch):
+    calls = []
+    orders = [
+        {
+            "fecha_cierre_date": "2026-10-31 23:59:59", "pagada": "Cerrada",
+            "num_cita": "NC-1", "numero_factura": "E340000000001", "total": 1215.40, "tax": 185.40,
+        },
+        {
+            "fecha_cierre_date": "2026-11-01 00:00:00", "pagada": "Cerrada",
+            "numero_factura": "E320000000001", "total": 118.0, "tax": 18.0,
+        },
+        {
+            "fecha_cierre_date": "2026-11-30 23:59:59", "pagada": "Eliminada",
+            "numero_factura": "E320000000002", "total": 118.0, "tax": 18.0,
+        },
+    ]
+
+    def request(method, url, **kwargs):
+        assert method == "GET"
+        assert kwargs["headers"] == {"APIKEY": "test-api-key"}
+        calls.append(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["r"][0])
+        return {"error": False, "data": orders[:1] if len(calls) == 1 else orders[1:]}
+
+    monkeypatch.setattr(worker, "_worker_timezone", lambda: ZoneInfo("America/Santo_Domingo"))
+    monkeypatch.setattr(worker, "_webservice_json_request", request)
+    config = _config()
+    config["constants_config"].update({
+        "_invupos_date_mode": "custom",
+        "_invupos_start_date": "2026-10-01",
+        "_invupos_end_date": "2026-11-30",
+    })
+    mapped, source, rejected = worker.fetch_invupos_sales(config)
+
+    assert calls == [
+        "citas/ordenesAllAdv/fini/1790827200/ffin/1793505599/tipo/all/grouping/false",
+        "citas/ordenesAllAdv/fini/1793505600/ffin/1796097599/tipo/all/grouping/false",
+    ]
+    assert source == "InvuPOS citas/ordenesAllAdv"
+    assert rejected == 1
+    assert [(row["fecha"], row["factura_no"], row["total_bruto"], row["total_impuestos"], row["total_neto"]) for row in mapped] == [
+        ("2026-10-31", "E340000000001", -1030.0, -185.4, -1215.4),
+        ("2026-11-01", "E320000000001", 100.0, 18.0, 118.0),
+    ]
+
+
+def test_invupos_history_reports_provider_error_instead_of_empty_period(monkeypatch):
+    monkeypatch.setattr(worker, "_webservice_json_request", lambda *args, **kwargs: {"error": True, "data": []})
+    config = _config()
+    config["constants_config"]["_invupos_date_mode"] = "yesterday"
+    with pytest.raises(ValueError, match="lista válida de órdenes"):
+        worker.fetch_invupos_sales(config)

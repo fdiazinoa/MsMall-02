@@ -2926,6 +2926,18 @@ export const ApiService = {
     );
   },
 
+  async changeUserPassword(userId: string, password: string, token: string): Promise<{ message: string }> {
+    const response = await fetch(`${BASE_URL}/admin/users/${encodeURIComponent(userId)}/password`, {
+      method: 'PUT',
+      headers: withAuthHeaders(token, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ password }),
+    });
+    if (!response.ok) {
+      throw new Error(await parseErrorDetail(response, 'No se pudo cambiar la contraseña.'));
+    }
+    return response.json();
+  },
+
   async sendUserPasswordRecovery(userId: string, token: string): Promise<{ message: string; target_user_id: string }> {
     return fetchJsonWithBaseFallback(
       `/admin/users/${encodeURIComponent(userId)}/password-recovery`,

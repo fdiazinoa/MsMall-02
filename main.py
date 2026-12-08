@@ -27,7 +27,7 @@ from starlette.concurrency import run_in_threadpool
 import anyio
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 import pandas as pd
 from thefuzz import process, fuzz
 import paramiko
@@ -125,7 +125,7 @@ from services.copilot_scheduled_tasks_service import (
 )
 from services import copilot_reports_service as copilot_reports
 from supabase import create_client, Client, ClientOptions
-from supabase_auth.errors import AuthRetryableError
+from supabase_auth.errors import AuthApiError, AuthRetryableError, AuthWeakPasswordError
 import httpx
 from services.supabase_http import SupabaseReadRetryClient
 import os
@@ -678,7 +678,7 @@ async def _get_access_context(user_id: str) -> Dict[str, Any]:
     return await asyncio.to_thread(_get_access_context_sync, user_id)
 
 
-def _get_access_context_sync(user_id: str) -> Dict[str, Any]:
+def _get_access_context_sync(user_id: str, *, trusted_roles_only: bool = False) -> Dict[str, Any]:
     if not supabase:
         raise HTTPException(status_code=500, detail="Supabase no configurado")
 
@@ -719,13 +719,15 @@ def _get_access_context_sync(user_id: str) -> Dict[str, Any]:
     except Exception as e:
         logger.warning(f"No se pudo cargar role de profiles para {user_id}: {e}")
 
-    try:
-        roles_res = supabase.table("usuarios_malls").select("rol").eq("usuario_id", user_id).execute()
-        mall_roles = [r.get("rol") for r in (roles_res.data or []) if r.get("rol")]
-    except Exception as e:
-        logger.warning(f"No se pudo cargar roles de usuarios_malls para {user_id}: {e}")
+    if not trusted_roles_only:
+        try:
+            roles_res = supabase.table("usuarios_malls").select("rol").eq("usuario_id", user_id).execute()
+            mall_roles = [r.get("rol") for r in (roles_res.data or []) if r.get("rol")]
+        except Exception as e:
+            logger.warning(f"No se pudo cargar roles de usuarios_malls para {user_id}: {e}")
 
-    effective_role = _resolve_effective_role(email, [profile_role, metadata_role, *mall_roles])
+    role_candidates = [profile_role] if trusted_roles_only else [profile_role, metadata_role, *mall_roles]
+    effective_role = _resolve_effective_role(email, role_candidates)
     role_key = effective_role
     role_name = effective_role.title()
     permissions = FACTORY_ROLE_PERMISSIONS.get(effective_role, FACTORY_ROLE_PERMISSIONS["auditor"])
@@ -762,6 +764,8 @@ def _get_access_context_sync(user_id: str) -> Dict[str, Any]:
                 has_assignment = True
     except Exception as e:
         logger.warning("No se pudo cargar RBAC para %s: %s", user_id, e)
+        if trusted_roles_only and not _is_system_admin_email(email):
+            raise HTTPException(status_code=503, detail="No se pudieron verificar los permisos del administrador.") from None
 
     if _is_system_admin_email(email):
         role_key = "admin"
@@ -8844,6 +8848,9 @@ class AdminUpdateUserRequest(BaseModel):
     role_id: Optional[str] = None
     mall_ids: Optional[List[str]] = None
 
+class AdminChangeUserPasswordRequest(BaseModel):
+    password: SecretStr
+
 class RolePermissionRequest(BaseModel):
     module_key: str
     can_view: bool = False
@@ -9058,6 +9065,61 @@ async def admin_get_users(admin_ctx: Dict[str, Any] = Depends(require_module_per
         logger.error(f"Error listing users: {e}")
         # If admin API fails (unsupported), returns empty or error
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.put("/api/v1/admin/users/{target_user_id}/password")
+def admin_change_user_password(
+    target_user_id: UUID,
+    payload: AdminChangeUserPasswordRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Supabase no está configurado.")
+
+    # Direct credential changes require a server-managed ADMIN role.
+    admin_ctx = _get_access_context_sync(user_id, trusted_roles_only=True)
+    if admin_ctx["role"] != "admin" or not _has_module_permission(admin_ctx, "users", "update"):
+        raise HTTPException(status_code=403, detail="Se requiere rol ADMIN con permiso para editar usuarios.")
+
+    password = payload.password.get_secret_value()
+    if len(password) < 8 or not password.strip():
+        raise HTTPException(status_code=400, detail="La nueva contraseña debe tener al menos 8 caracteres.")
+
+    target_id = str(target_user_id)
+    try:
+        target = _extract_auth_user(supabase.auth.admin.get_user_by_id(target_id))
+        if not _user_field(target, "id"):
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+        if (_user_field(target, "app_metadata", {}) or {}).get("portal_client"):
+            raise HTTPException(status_code=403, detail="Esta acción está disponible para usuarios internos.")
+
+        supabase.auth.admin.update_user_by_id(target_id, {"password": password})
+    except HTTPException:
+        raise
+    except AuthWeakPasswordError:
+        raise HTTPException(status_code=400, detail="La contraseña no cumple la política de seguridad.") from None
+    except AuthApiError as error:
+        if error.code == "user_not_found":
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.") from None
+        if error.code == "same_password":
+            raise HTTPException(status_code=400, detail="Elige una contraseña diferente a la actual.") from None
+        logger.error("Supabase rechazó el cambio de contraseña del usuario %s", target_id)
+        raise HTTPException(status_code=502, detail="No se pudo cambiar la contraseña.") from None
+    except Exception:
+        logger.error("Error cambiando la contraseña del usuario %s", target_id)
+        raise HTTPException(status_code=502, detail="No se pudo cambiar la contraseña.") from None
+
+    try:
+        supabase.table("system_audit_logs").insert({
+            "usuario_id": user_id,
+            "mall_id": None,
+            "accion": "USER_PASSWORD_CHANGED",
+            "detalle": "Un administrador cambió la contraseña de un usuario.",
+            "metadata": {"target_user_id": target_id},
+        }).execute()
+    except Exception:
+        logger.warning("No se pudo auditar el cambio de contraseña del usuario %s", target_id)
+
+    return {"message": "Contraseña actualizada correctamente."}
 
 @app.post("/api/v1/admin/users/{target_user_id}/password-recovery")
 async def admin_send_password_recovery(

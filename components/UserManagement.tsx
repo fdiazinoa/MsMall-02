@@ -42,7 +42,11 @@ export const UserManagement: React.FC = () => {
   const [editEmail, setEditEmail] = useState('');
   const [editName, setEditName] = useState('');
   const [savingUser, setSavingUser] = useState(false);
+  const [showPasswordForm, setShowPasswordForm] = useState(false);
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState('');
   const [sendingRecoveryUserId, setSendingRecoveryUserId] = useState<string | null>(null);
+  const canChangePassword = isAdmin && canAccess('users', 'update');
 
   // Create User Modal State
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -145,6 +149,8 @@ export const UserManagement: React.FC = () => {
 
   const openAssignmentModal = (user: any) => {
     setSelectedUser(user);
+    setShowPasswordForm(false);
+    setPasswordError('');
     // Pre-select existing malls
     const currentIds = user.malls?.map((m: any) => m.mall_id) || [];
     setSelectedMallIds(currentIds);
@@ -184,6 +190,34 @@ export const UserManagement: React.FC = () => {
       alert(`Error actualizando usuario: ${e?.message || e}`);
     } finally {
       setSavingUser(false);
+    }
+  };
+
+  const handleChangePassword = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canChangePassword || !session?.access_token || !selectedUser || savingPassword) return;
+
+    const fields = new FormData(event.currentTarget);
+    const password = String(fields.get('password') || '');
+    if (Array.from(password).length < 8 || !password.trim()) {
+      setPasswordError('La nueva contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+    if (password !== fields.get('confirmation')) {
+      setPasswordError('Las contraseñas no coinciden.');
+      return;
+    }
+
+    setSavingPassword(true);
+    setPasswordError('');
+    try {
+      const result = await ApiService.changeUserPassword(selectedUser.id, password, session.access_token);
+      setShowPasswordForm(false);
+      alert(result.message);
+    } catch (error) {
+      setPasswordError(error instanceof Error ? error.message : 'No se pudo cambiar la contraseña.');
+    } finally {
+      setSavingPassword(false);
     }
   };
 
@@ -361,7 +395,7 @@ export const UserManagement: React.FC = () => {
       {/* Assignment Modal */}
       {assignmentModalOpen && selectedUser && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg p-4">
+          <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg max-h-full overflow-y-auto p-4">
             <h3 className="text-lg font-bold mb-4">Editar Usuario</h3>
             <div className="space-y-3 mb-4">
               <input
@@ -401,16 +435,66 @@ export const UserManagement: React.FC = () => {
                 ))}
               </div>
             )}
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setAssignmentModalOpen(false)} className="px-4 py-2 text-slate-600">Cancelar</button>
-              <button
-                onClick={handleSaveAssignments}
-                disabled={savingUser}
-                className="px-4 py-2 bg-indigo-600 text-white rounded disabled:opacity-50"
-              >
-                {savingUser ? 'Guardando...' : 'Guardar Cambios'}
-              </button>
-            </div>
+            {canChangePassword && showPasswordForm ? (
+              <form onSubmit={handleChangePassword} className="space-y-3 border-t border-slate-200 pt-4">
+                <p className="text-sm font-semibold text-slate-700">Cambiar contraseña de {selectedUser.email || selectedUser.nombre || selectedUser.id}</p>
+                <label className="block text-sm font-medium text-slate-700">
+                  Nueva contraseña (mínimo 8 caracteres)
+                  <input
+                    name="password"
+                    type="password"
+                    autoComplete="new-password"
+                    autoFocus
+                    required
+                    disabled={savingPassword}
+                    className="mt-1 w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </label>
+                <label className="block text-sm font-medium text-slate-700">
+                  Confirmar nueva contraseña
+                  <input
+                    name="confirmation"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    disabled={savingPassword}
+                    className="mt-1 w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </label>
+                {passwordError && <p role="alert" className="text-sm text-rose-700">{passwordError}</p>}
+                <div className="flex justify-end gap-2">
+                  <button type="button" disabled={savingPassword} onClick={() => setShowPasswordForm(false)} className="px-4 py-2 text-slate-600">
+                    Volver
+                  </button>
+                  <button type="submit" disabled={savingPassword} className="px-4 py-2 bg-indigo-600 text-white rounded disabled:opacity-50">
+                    {savingPassword ? 'Cambiando...' : 'Guardar contraseña'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {canChangePassword && (
+                  <button
+                    onClick={() => {
+                      setPasswordError('');
+                      setShowPasswordForm(true);
+                    }}
+                    disabled={savingUser}
+                    className="mr-auto px-4 py-2 text-indigo-600 hover:text-indigo-800 disabled:opacity-50"
+                  >
+                    Cambiar contraseña
+                  </button>
+                )}
+                <button onClick={() => setAssignmentModalOpen(false)} className="px-4 py-2 text-slate-600">Cancelar</button>
+                <button
+                  onClick={handleSaveAssignments}
+                  disabled={savingUser}
+                  className="px-4 py-2 bg-indigo-600 text-white rounded disabled:opacity-50"
+                >
+                  {savingUser ? 'Guardando...' : 'Guardar Cambios'}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

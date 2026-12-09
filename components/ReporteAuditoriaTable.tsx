@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronRight, ChevronDown, Loader2, ArrowUpDown } from 'lucide-react';
 import { useFormatCurrency } from '../hooks/useFormatCurrency';
+import { formatAuditTime } from '../utils/formatAuditTime';
 
 interface ReporteAuditoriaTableProps {
     data: any[];
@@ -198,7 +199,7 @@ export const ReporteAuditoriaTable: React.FC<ReporteAuditoriaTableProps> = ({
                                                                             return (
                                                                                 <tr key={detail.id} className={`hover:bg-slate-50/80 transition-colors ${isNegative ? 'bg-red-50/50' : ''}`}>
                                                                                     <td className="px-4 py-2.5 text-slate-600">{detail.fecha}</td>
-                                                                                    <td className="px-4 py-2.5 text-slate-500">{detail.hora}</td>
+                                                                                    <td className="px-4 py-2.5 text-slate-500">{formatAuditTime(detail.hora)}</td>
                                                                                     <td className="px-4 py-2.5 font-medium text-slate-700">{detail.factura_no}</td>
                                                                                     <td className={`px-4 py-2.5 text-right font-mono ${detail.total_bruto < 0 ? 'text-red-600 font-bold' : 'text-slate-600'}`}>
                                                                                         {formatAmount(detail.total_bruto)}

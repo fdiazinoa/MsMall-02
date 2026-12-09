@@ -2134,7 +2134,7 @@ export const ApiService = {
     try {
       let query = supabase
         .from('ventas')
-        .select('id,local_id,fecha,hora,factura_no,ticket_numero:metadata->>ticket_numero,total_bruto,total_impuestos,total_neto')
+        .select('id,local_id,fecha,hora,factura_no,total_bruto,total_impuestos,total_neto')
         .eq('local_id', localId)
         .gte('fecha', dates.startDate)
         .lte('fecha', dates.endDate)
@@ -2144,9 +2144,8 @@ export const ApiService = {
       const { data, error } = await query;
 
       if (error) throw error;
-      return ((data as (SaleDetail & { ticket_numero: string | null })[]) || []).map(({ ticket_numero, ...row }) => ({
+      return ((data as SaleDetail[]) || []).map((row) => ({
         ...row,
-        factura_no: ticket_numero?.trim() || row.factura_no,
         ...normalizeSaleTotals(row)
       }));
     } catch (error) {

@@ -94,3 +94,22 @@
 - `token_type=app` intenta reutilizar login existente de Supabase (`sign_in_with_password`).
 - Si el flujo real de usuarios difiere, ajustar integración en `routers/token_auth.py` (`authenticate_app_user`).
 - La UI admin de seguridad usa wrappers `/api/v1/security/*` para operar con la sesión actual de MsMall Web sin pedir credenciales adicionales.
+
+## Facturas de CLIC-POS al cierre Z
+
+El emisor usa la ruta exporter con `meta.contract_type = "clic_pos_sales_v1"`,
+`meta.granularity = "transaction"` y el identificador estable del lote en
+`meta.batch_id`. Debe conservar la misma identidad de cada documento al reintentar.
+
+| Campo de la fila | Requisito |
+| --- | --- |
+| `documento_numero` | Identificador estable y único dentro del local, incluso si dos cajas usan el mismo número visible. |
+| `ticket_numero` | Número visible en el ticket. |
+| `fecha_venta`, `hora_venta` | Fecha y hora locales de emisión. |
+| `total_bruto`, `total_impuesto`, `total_neto` | Importes en la moneda de emisión de la factura, independientemente de la moneda del cobro. MsMall registra los importes que recibe. |
+| `comprobante` | NCF o e-NCF, cuando se incluya. |
+| `moneda` | Código de tres letras de la factura, cuando se incluya. |
+| `tasa_cambio` | Tasa de emisión positiva y finita, cuando se incluya. |
+
+En la venta, `factura_no` conserva `documento_numero`. Los campos
+`ticket_numero`, `comprobante`, `moneda` y `tasa_cambio` quedan en `metadata`.

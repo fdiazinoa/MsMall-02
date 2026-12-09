@@ -1,7 +1,19 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
+
+from pydantic import BaseModel, Field, StringConstraints
+
+
+CLIC_POS_SALES_CONTRACT = "clic_pos_sales_v1"
+
+
+class ClicPosSaleDetails(BaseModel):
+    ticket_numero: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    comprobante: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]] = None
+    moneda: Optional[Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z]{3}$")]] = None
+    tasa_cambio: Optional[Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]] = None
 
 
 def _as_clean_text(value: Any) -> Optional[str]:
@@ -50,6 +62,10 @@ def map_exporter_ingest_row_to_sale(exporter_row: Dict[str, Any]) -> Dict[str, A
         "cantidad_documentos": exporter_row.get("cantidad_documentos"),
         "raw_meta": exporter_row.get("raw_meta"),
     }
+
+    if exporter_row.get("contract_type") == CLIC_POS_SALES_CONTRACT:
+        details = ClicPosSaleDetails.model_validate(exporter_row.get("raw_row"))
+        metadata.update(details.model_dump(exclude_none=True))
 
     sale = {
         "mall_id": exporter_row.get("mall_id"),

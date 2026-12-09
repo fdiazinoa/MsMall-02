@@ -552,6 +552,56 @@ def test_exporter_sync_ingest_transaction_persists_and_dedups():
     assert sales_after_second[0]["total_neto"] == 82.0
 
 
+def test_clic_pos_export_preserves_invoice_details_and_retries_without_duplicates():
+    client, svc, store = build_test_client()
+    store.local_codes[("mall-1", "local-1")] = "CLI-001"
+    access_token = _issue_exporter_access_for_local(client, svc, store, "mall-1", "local-1")
+    headers = {"Authorization": f"Bearer {access_token}"}
+    payload = {
+        "mall_id": "mall-1",
+        "local_id": "local-1",
+        "meta": {"granularity": "transaction", "contract_type": "clic_pos_sales_v1", "batch_id": "z-1"},
+        "rows": [{
+            "documento_numero": "pos-caja-1-100",
+            "ticket_numero": "100",
+            "comprobante": "E320000000001",
+            "fecha_venta": "2026-12-08",
+            "hora_venta": "10:20:30",
+            "total_bruto": 118.0,
+            "total_impuesto": 18.0,
+            "total_neto": 100.0,
+            "moneda": "usd",
+            "tasa_cambio": 62.35,
+        }],
+    }
+
+    first = client.post("/api/v1/exporter/sync/ingest", headers=headers, json=payload)
+    retry = client.post("/api/v1/exporter/sync/ingest", headers=headers, json=payload)
+    assert first.status_code == retry.status_code == 200
+    assert first.json()["ventas_inserted"] == 1
+    assert retry.json()["ventas_updated"] == 1
+    sale, = store.list_sales_rows()
+    assert sale["factura_no"] == "pos-caja-1-100"
+    assert sale["metadata"]["ticket_numero"] == "100"
+    assert sale["metadata"]["comprobante"] == "E320000000001"
+    assert sale["metadata"]["moneda"] == "USD"
+    assert sale["metadata"]["tasa_cambio"] == 62.35
+
+    payload["meta"]["batch_id"] = "z-2"
+    payload["rows"][0]["documento_numero"] = "pos-caja-2-100"
+    payload["rows"][0]["comprobante"] = "E320000000002"
+    second_close = client.post("/api/v1/exporter/sync/ingest", headers=headers, json=payload)
+    assert second_close.status_code == 200
+    assert second_close.json()["ventas_inserted"] == 1
+    assert len(store.list_sales_rows()) == 2
+
+    payload["rows"][0]["tasa_cambio"] = 0
+    invalid = client.post("/api/v1/exporter/sync/ingest", headers=headers, json=payload)
+    assert invalid.status_code == 422
+    assert "tasa_cambio" in invalid.json()["detail"]
+    assert len(store.list_sales_rows()) == 2
+
+
 def test_exporter_sync_ingest_daily_requires_resumen_id_when_no_documento():
     client, svc, store = build_test_client()
     store.local_codes[("mall-1", "local-1")] = "CLI-001"

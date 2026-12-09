@@ -14,8 +14,10 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from services.exporter_sales_promotion_service import (
+    CLIC_POS_SALES_CONTRACT,
+    ClicPosSaleDetails,
     build_sales_dedup_key,
     prepare_exporter_sales_rows,
     promote_exporter_rows_to_sales,
@@ -1217,6 +1219,14 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
             if granularity == "daily" and exporter_cfg.get("allow_daily") is False:
                 raise HTTPException(status_code=422, detail="Granularity 'daily' no permitido para este local")
 
+        contract_type = (
+            _as_str_or_none(meta.get("contract_type"))
+            or _as_str_or_none((exporter_cfg or {}).get("contract_type"))
+            or "msmall_sales_v1"
+        )
+        if contract_type == CLIC_POS_SALES_CONTRACT and granularity != "transaction":
+            raise HTTPException(status_code=422, detail="CLIC-POS requiere granularidad transaction")
+
         if not rows:
             response = {
                 "accepted": True,
@@ -1251,11 +1261,6 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
 
         errors: List[str] = []
         persist_rows: List[Dict[str, Any]] = []
-        contract_type = (
-            _as_str_or_none(meta.get("contract_type"))
-            or _as_str_or_none((exporter_cfg or {}).get("contract_type"))
-            or "msmall_sales_v1"
-        )
         chunk_index = _coerce_int(meta.get("chunk_index"), row_idx=0, field_name="chunk_index", errors=[])
         chunk_total = _coerce_int(meta.get("chunk_total"), row_idx=0, field_name="chunk_total", errors=[])
 
@@ -1264,6 +1269,14 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
                 errors.append(f"row {idx}: cada elemento de rows debe ser objeto")
                 continue
             normalized = _canonicalize_exporter_row(row, row_idx=idx, granularity=granularity, errors=errors)
+            if contract_type == CLIC_POS_SALES_CONTRACT:
+                if not _has_value(row.get("documento_numero")):
+                    errors.append(f"row {idx}: se requiere un documento_numero estable para CLIC-POS")
+                try:
+                    ClicPosSaleDetails.model_validate(row)
+                except ValidationError as exc:
+                    fields = ", ".join(str(error["loc"][0]) for error in exc.errors())
+                    errors.append(f"row {idx}: campos CLIC-POS invalidos: {fields}")
             persist_rows.append({
                 "mall_id": payload_mall_id,
                 "local_id": payload_local_id,

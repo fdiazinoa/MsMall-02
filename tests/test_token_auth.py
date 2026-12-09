@@ -552,6 +552,40 @@ def test_exporter_sync_ingest_transaction_persists_and_dedups():
     assert sales_after_second[0]["total_neto"] == 82.0
 
 
+def test_exporter_preserves_visible_ticket_number_without_changing_sale_identity():
+    client, svc, store = build_test_client()
+    store.local_codes[("mall-1", "local-1")] = "CLI-001"
+    access_token = _issue_exporter_access_for_local(client, svc, store, "mall-1", "local-1")
+    source_id = "f2a0ff17-2f45-4576-8142-3049223b40a1"
+    payload = {
+        "mall_id": "mall-1",
+        "local_id": "local-1",
+        "rows": [{
+            "documento_numero": source_id,
+            "ticket_numero": " TCK6000001 ",
+            "fecha_venta": "2026-12-09",
+            "hora_venta": "12:23:21",
+            "total_bruto": 118.67, "total_impuesto": 18.10, "total_neto": 100.57,
+        }],
+        "meta": {"granularity": "transaction"},
+    }
+    headers = {"Authorization": f"Bearer {access_token}"}
+    first = client.post("/api/v1/exporter/sync/ingest", headers=headers, json=payload)
+    assert first.status_code == 200, first.text
+    original = store.list_sales_rows()[0]
+    assert original["factura_no"] == source_id
+    assert original["metadata"]["ticket_numero"] == "TCK6000001"
+
+    payload["rows"][0]["ticket_numero"] = "TCK6000002"
+    retry = client.post("/api/v1/exporter/sync/ingest", headers=headers, json=payload)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["ventas_inserted"] == 0
+    assert retry.json()["ventas_updated"] == 1
+    [updated] = store.list_sales_rows()
+    assert updated["id"] == original["id"]
+    assert updated["metadata"]["ticket_numero"] == "TCK6000002"
+
+
 def test_exporter_sync_ingest_daily_requires_resumen_id_when_no_documento():
     client, svc, store = build_test_client()
     store.local_codes[("mall-1", "local-1")] = "CLI-001"

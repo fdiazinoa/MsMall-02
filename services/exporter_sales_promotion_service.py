@@ -50,11 +50,6 @@ def map_exporter_ingest_row_to_sale(exporter_row: Dict[str, Any]) -> Dict[str, A
         "cantidad_documentos": exporter_row.get("cantidad_documentos"),
         "raw_meta": exporter_row.get("raw_meta"),
     }
-    raw_row = exporter_row.get("raw_row")
-    if granularity == "transaction" and isinstance(raw_row, dict):
-        ticket_numero = raw_row.get("ticket_numero")
-        if isinstance(ticket_numero, str):
-            metadata["ticket_numero"] = ticket_numero.strip()
 
     sale = {
         "mall_id": exporter_row.get("mall_id"),

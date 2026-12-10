@@ -16,7 +16,9 @@ En la Function:
 - `SUPABASE_KEY` (solo para acceso backend a las tablas)
 - `WORKER_API_URL=https://msmall-02-production.up.railway.app/api`, dirigido al servicio FastAPI `MsMall-02`
 - `PENDING_IMPORT_MONITOR_TOKEN`, secreto aleatorio de al menos 32 caracteres
-- `RESEND_API_KEY`, cuando las notificaciones por correo estén habilitadas
+- `RESEND_API_KEY`, respaldo opcional para las notificaciones por correo
+
+Para usar la clave guardada en **Mensajería Resend** de MsMall, la Function necesita acceso de servidor al RPC `msmall_resend_api_key` con el rol `service_role`. Si el RPC no está disponible, la Function usa el respaldo `RESEND_API_KEY` cuando está definido.
 
 El servicio FastAPI `MsMall-02` debe tener exactamente el mismo
 `PENDING_IMPORT_MONITOR_TOKEN`. Se puede generar uno con:

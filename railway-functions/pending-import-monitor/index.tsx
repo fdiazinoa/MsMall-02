@@ -89,7 +89,6 @@ function workerApiUrl(): string {
 
 const SUPABASE_URL = requiredEnv("SUPABASE_URL");
 const SUPABASE_KEY = requiredEnv("SUPABASE_KEY");
-const RESEND_API_KEY = Bun.env.RESEND_API_KEY!;
 const WORKER_API_URL = workerApiUrl();
 const PENDING_IMPORT_MONITOR_TOKEN = requiredEnv("PENDING_IMPORT_MONITOR_TOKEN");
 const DOMINICAN_TIMEZONE = "America/Santo_Domingo";
@@ -99,7 +98,6 @@ if (PENDING_IMPORT_MONITOR_TOKEN.length < 32) {
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
-const resend = new Resend(RESEND_API_KEY);
 
 function startOfTodayInDominicanRepublic(): Date {
   const dateParts = new Intl.DateTimeFormat("en-CA", {
@@ -393,6 +391,15 @@ async function sendNotificationEmail(
     return;
   }
 
+  const { data: storedKey, error: keyError } = await supabase.rpc("msmall_resend_api_key", {});
+  const apiKey = (!keyError && typeof storedKey === "string" ? storedKey : null)
+    || Bun.env.RESEND_API_KEY?.trim();
+  if (!apiKey) {
+    console.error("No hay una clave de Resend disponible para el monitor de importaciones.");
+    return;
+  }
+  const resend = new Resend(apiKey);
+
   // Agrupar por local para enviar emails personalizados
   const emailsByLocal = new Map<
     string,
@@ -445,15 +452,19 @@ async function sendNotificationEmail(
     );
 
     try {
-      await resend.emails.send({
+      const { error } = await resend.emails.send({
         from: "Monitor <notificaciones@mercasend.net>",
         to: email_data.to,
         subject,
         html,
       });
+      if (error) {
+        console.error("Resend rechazó el correo del monitor.");
+        continue;
+      }
       console.log(`✅ Email sent to ${email_data.to.join(", ")}`);
-    } catch (e) {
-      console.error(`Error sending email:`, e);
+    } catch {
+      console.error("No se pudo enviar el correo del monitor por Resend.");
     }
   }
 }

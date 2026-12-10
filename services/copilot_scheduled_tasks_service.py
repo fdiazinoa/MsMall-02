@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -14,6 +15,7 @@ from services.missing_days_email_service import (
     load_resend_sender_config,
     send_resend_email,
 )
+from services.resend_credentials import resolve_resend_api_key
 from services.sales_gap_service import expected_sales_dates, load_actual_sales_dates_by_local
 
 
@@ -301,6 +303,9 @@ def send_consecutive_missing_sales_report(
         body_message=text_body,
     )
     sender = load_resend_sender_config(supabase_client)
+    if send_email is send_resend_email:
+        api_key, _ = resolve_resend_api_key(supabase_client)
+        send_email = partial(send_resend_email, api_key=api_key)
     resend_result = send_email(
         recipient_email,
         subject,

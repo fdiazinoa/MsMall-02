@@ -901,6 +901,7 @@ export interface ResendMessagingStatus {
   from_name: string;
   configured: boolean;
   api_key_env: string;
+  api_key_source?: 'msmall' | 'environment' | null;
 }
 
 export interface ResendTestMessageResponse {

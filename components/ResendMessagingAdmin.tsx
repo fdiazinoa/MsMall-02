@@ -72,6 +72,8 @@ export const ResendMessagingAdmin: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savingSender, setSavingSender] = useState(false);
+  const [apiKey, setApiKey] = useState('');
+  const [savingApiKey, setSavingApiKey] = useState(false);
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [sendingNow, setSendingNow] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -267,6 +269,25 @@ export const ResendMessagingAdmin: React.FC = () => {
     }
   };
 
+  const handleSaveApiKey = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const key = apiKey.trim();
+    if (!token || savingApiKey || !key) return;
+
+    setSavingApiKey(true);
+    setFlash(null);
+    try {
+      const saved = await ApiService.saveResendApiKey(key, token);
+      setStatus(saved);
+      setApiKey('');
+      setFlash({ kind: 'success', message: 'Clave de Resend guardada. Usa Enviar prueba para comprobar el envío.' });
+    } catch (e: any) {
+      setFlash({ kind: 'error', message: e?.message || 'No se pudo guardar la clave de Resend.' });
+    } finally {
+      setSavingApiKey(false);
+    }
+  };
+
   const handleSaveSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !currentMall?.id) {
@@ -305,7 +326,7 @@ export const ResendMessagingAdmin: React.FC = () => {
       return;
     }
     if (!resendConfigured) {
-      setFlash({ kind: 'error', message: 'Configure RESEND_API_KEY antes de enviar auditorías.' });
+      setFlash({ kind: 'error', message: 'Guarde la clave de Resend antes de enviar auditorías.' });
       return;
     }
     if (schedule.enabled && schedule.weekdays.length === 0) {
@@ -420,17 +441,13 @@ export const ResendMessagingAdmin: React.FC = () => {
               />
             </div>
 
-            <div className="flex justify-between gap-4 border-t border-slate-100 pt-3">
-              <span className="text-slate-500">Secreto</span>
-              <span className="font-mono font-bold text-slate-800">{status?.api_key_env || 'RESEND_API_KEY'}</span>
-            </div>
           </div>
 
           <div className="flex justify-end">
             <button
               type="button"
               onClick={handleSaveSender}
-              disabled={savingSender || loading}
+              disabled={savingSender || savingApiKey || loading}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-700 shadow-sm transition-all hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {savingSender ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
@@ -438,10 +455,45 @@ export const ResendMessagingAdmin: React.FC = () => {
             </button>
           </div>
 
+          <form onSubmit={handleSaveApiKey} className="space-y-3 border-t border-slate-100 pt-4">
+            <div className="space-y-1.5">
+              <label htmlFor="resend-api-key" className="block text-sm font-bold text-slate-800">Clave API de Resend</label>
+              <input
+                id="resend-api-key"
+                type="password"
+                autoComplete="new-password"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                disabled={savingApiKey}
+                placeholder={resendConfigured ? 'Introduce una nueva clave' : 're_…'}
+                maxLength={256}
+                required
+                className="w-full rounded-xl border border-slate-200 px-4 py-3 font-mono text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              {resendConfigured && (
+                <p className="text-xs text-slate-500">
+                  {status?.api_key_source === 'msmall' ? 'Guardada en MsMall.' : 'Configurada en el servidor.'}
+                </p>
+              )}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={loading || savingApiKey || savingSender || !apiKey.trim()}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-700 shadow-sm transition-all hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {savingApiKey ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                {savingApiKey ? 'Guardando...' : resendConfigured ? 'Reemplazar clave' : 'Guardar clave'}
+              </button>
+            </div>
+          </form>
+
           {resendMissingKey && !loading && (
             <div className="flex gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
               <ShieldCheck size={18} className="mt-0.5 shrink-0" />
-              <span>Configure RESEND_API_KEY en el entorno del backend para activar el envío real.</span>
+              <span>Guarde la clave de Resend para habilitar el envío.</span>
             </div>
           )}
         </section>
@@ -488,7 +540,7 @@ export const ResendMessagingAdmin: React.FC = () => {
           <div className="flex justify-end">
             <button
               type="submit"
-              disabled={saving || loading || !resendConfigured}
+              disabled={saving || savingApiKey || loading || !resendConfigured}
               className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-lg shadow-indigo-200 transition-all hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}

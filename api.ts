@@ -3043,6 +3043,21 @@ export const ApiService = {
     );
   },
 
+  async saveResendApiKey(apiKey: string, token: string): Promise<ResendMessagingStatus> {
+    return fetchJsonWithBaseFallback<ResendMessagingStatus>(
+      '/admin/messaging/resend/api-key',
+      {
+        method: 'PUT',
+        headers: withAuthHeaders(token, {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        }),
+        body: JSON.stringify({ api_key: apiKey })
+      },
+      "No se pudo guardar la clave de Resend"
+    );
+  },
+
   async saveResendSenderConfig(payload: ResendSenderConfigPayload, token: string): Promise<ResendMessagingStatus> {
     return fetchJsonWithBaseFallback<ResendMessagingStatus>(
       '/admin/messaging/resend/sender',

@@ -124,6 +124,7 @@ from services.copilot_scheduled_tasks_service import (
     parse_copilot_schedule_request,
 )
 from services import copilot_reports_service as copilot_reports
+from services.resend_credentials import RESEND_API_KEY_ENV, resolve_resend_api_key, store_resend_api_key
 from supabase import create_client, Client, ClientOptions
 from supabase_auth.errors import AuthApiError, AuthRetryableError, AuthWeakPasswordError
 import httpx
@@ -173,7 +174,6 @@ SYSTEM_ADMIN_EMAILS = {
     for e in (os.getenv("SYSTEM_ADMIN_EMAILS", "fdiaz@mercasend.net")).split(",")
     if e and e.strip()
 }
-RESEND_API_KEY_ENV = "RESEND_API_KEY"
 RESEND_DOMAIN = "mercasend.net"
 RESEND_FROM_EMAIL = "notificaciones@mercasend.net"
 RESEND_FROM_NAME = "MercaSend Notificaciones"
@@ -7377,12 +7377,14 @@ def _resolve_resend_sender_config() -> Dict[str, str]:
 
 def _resend_config_status() -> Dict[str, Any]:
     sender = _resolve_resend_sender_config()
+    _, key_source = resolve_resend_api_key(supabase)
     return {
         "provider": "resend",
         "domain": RESEND_DOMAIN,
         "from_email": sender["from_email"],
         "from_name": sender["from_name"],
-        "configured": bool(os.getenv(RESEND_API_KEY_ENV)),
+        "configured": key_source is not None,
+        "api_key_source": key_source,
         "api_key_env": RESEND_API_KEY_ENV,
     }
 
@@ -7395,11 +7397,11 @@ def _send_resend_email(
     cc_emails: Optional[List[str]] = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    api_key = os.getenv(RESEND_API_KEY_ENV)
+    api_key, _ = resolve_resend_api_key(supabase)
     if not api_key:
         raise HTTPException(
             status_code=503,
-            detail=f"Resend no esta configurado. Falta la variable {RESEND_API_KEY_ENV}.",
+            detail="Configure la clave en Mensajería Resend.",
         )
 
     sender = _resolve_resend_sender_config()
@@ -7451,6 +7453,7 @@ def _send_resend_email(
             detail = parsed.get("message") or parsed.get("detail") or parsed.get("error") or raw
         except Exception:
             detail = raw or "Resend rechazo el envio."
+        detail = str(detail).replace(api_key, "[oculto]")
         logger.warning("Resend API error %s: %s", e.code, detail)
         raise HTTPException(status_code=502, detail=f"Resend: {detail}")
     except urllib.error.URLError as e:
@@ -7709,7 +7712,35 @@ def _missing_days_report_url(mall_id: str, local_id: str, fecha_inicio: str, fec
 
 @app.get("/api/v1/admin/messaging/resend")
 async def get_resend_messaging_config(admin_ctx: Dict[str, Any] = Depends(require_admin_access)):
-    return _resend_config_status()
+    return await asyncio.to_thread(_resend_config_status)
+
+
+@app.put("/api/v1/admin/messaging/resend/api-key")
+async def update_resend_api_key(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    if supabase is None:
+        raise HTTPException(status_code=503, detail="El almacenamiento de la clave de Resend no está disponible.")
+    admin_ctx = await asyncio.to_thread(_get_access_context_sync, user_id, trusted_roles_only=True)
+    if admin_ctx["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Se requiere rol ADMIN para configurar la clave de Resend.")
+
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    key = payload.get("api_key") if isinstance(payload, dict) else None
+    key = key.strip() if isinstance(key, str) else ""
+    if len(key) > 256 or not re.fullmatch(r"re_[A-Za-z0-9_-]+", key):
+        raise HTTPException(status_code=400, detail="Ingrese una clave de Resend válida que empiece por re_.")
+
+    try:
+        await asyncio.to_thread(store_resend_api_key, supabase, key)
+    except Exception:
+        logger.error("No se pudo guardar la clave de Resend en Supabase Vault.")
+        raise HTTPException(status_code=503, detail="No se pudo guardar la clave de Resend.") from None
+    return await asyncio.to_thread(_resend_config_status)
 
 
 @app.put("/api/v1/admin/messaging/resend/sender")
@@ -7887,8 +7918,9 @@ async def send_missing_days_email_now(
 ):
     if not supabase:
         raise HTTPException(status_code=500, detail="Supabase no configurado.")
-    if not os.getenv(RESEND_API_KEY_ENV):
-        raise HTTPException(status_code=503, detail=f"Resend no esta configurado. Falta {RESEND_API_KEY_ENV}.")
+    api_key, _ = await asyncio.to_thread(resolve_resend_api_key, supabase)
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Configure la clave en Mensajería Resend.")
 
     mall_id = (payload.mall_id or "").strip()
     if not mall_id:

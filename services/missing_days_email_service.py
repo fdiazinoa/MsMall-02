@@ -8,9 +8,11 @@ import re
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from html import escape
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from services.resend_credentials import resolve_resend_api_key
 from services.sales_gap_service import (
     expected_sales_dates,
     load_actual_sales_dates_by_local,
@@ -23,7 +25,6 @@ except ImportError:  # pragma: no cover - Python 3.8 fallback only.
     ZoneInfo = None
 
 
-RESEND_API_KEY_ENV = "RESEND_API_KEY"
 RESEND_FROM_EMAIL = "notificaciones@mercasend.net"
 RESEND_FROM_NAME = "MercaSend Notificaciones"
 RESEND_USER_AGENT = "MSMALL-API/1.0 (mercasend.net)"
@@ -486,10 +487,13 @@ def send_resend_email(
     cc_emails: Optional[List[str]] = None,
     from_email: Optional[str] = None,
     from_name: Optional[str] = None,
+    *,
+    api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    api_key = os.getenv(RESEND_API_KEY_ENV)
+    if api_key is None:
+        api_key, _ = resolve_resend_api_key()
     if not api_key:
-        raise RuntimeError(f"Falta {RESEND_API_KEY_ENV}.")
+        raise RuntimeError("Configure la clave en Mensajería Resend.")
 
     sender = load_resend_sender_config()
     sender_email = _normalize_sender_email(from_email or sender["from_email"])
@@ -524,7 +528,8 @@ def send_resend_email(
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Resend {exc.code}: {raw or exc.reason}") from exc
+        detail = str(raw or exc.reason).replace(api_key, "[oculto]")
+        raise RuntimeError(f"Resend {exc.code}: {detail}") from None
     except urllib.error.URLError as exc:
         raise RuntimeError(f"No se pudo conectar con Resend: {exc}") from exc
 
@@ -827,6 +832,9 @@ def send_consolidated_missing_days_email_for_mall(
         body_message=text_body,
     )
     sender = load_resend_sender_config(supabase_client)
+    if send_email is send_resend_email:
+        api_key, _ = resolve_resend_api_key(supabase_client)
+        send_email = partial(send_resend_email, api_key=api_key)
     try:
         resend_result = send_email(
             admin_emails[0],
@@ -927,6 +935,9 @@ def send_missing_days_emails_for_mall(
     results: List[Dict[str, Any]] = []
     cc_emails = [str(email or "").strip().lower() for email in (settings.get("cc_emails") or []) if email]
     sender = load_resend_sender_config(supabase_client)
+    if send_email is send_resend_email:
+        api_key, _ = resolve_resend_api_key(supabase_client)
+        send_email = partial(send_resend_email, api_key=api_key)
     subject_template = settings.get("subject_template") or DEFAULT_MISSING_DAYS_SUBJECT_TEMPLATE
     body_template = settings.get("body_template") or DEFAULT_MISSING_DAYS_BODY_TEMPLATE
 
@@ -1065,7 +1076,8 @@ def run_missing_days_email_scheduler(
 ) -> Dict[str, Any]:
     if not supabase_client:
         return {"executed": False, "reason": "supabase_not_configured", "runs": []}
-    if not os.getenv(RESEND_API_KEY_ENV):
+    api_key, _ = resolve_resend_api_key(supabase_client)
+    if not api_key:
         return {"executed": False, "reason": "resend_not_configured", "runs": []}
 
     try:

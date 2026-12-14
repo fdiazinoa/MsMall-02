@@ -1,3 +1,4 @@
+import { CubeClientPicker } from './CubeClientPicker';
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthProvider';
 import { ApiService, LocalCustomFieldDefinition } from '../api';
@@ -292,20 +293,8 @@ export const SalesCube: React.FC = () => {
                     </select>
                 </div>
 
-                <div>
-                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase">Cliente</label>
-                    <select
-                        value={selectedLocal}
-                        onChange={(e) => setSelectedLocal(e.target.value)}
-                        className="bg-slate-50 border border-slate-200 text-slate-700 text-sm rounded-xl focus:ring-indigo-500 focus:border-indigo-500 block w-full p-2.5 outline-none min-w-[220px]"
-                    >
-                        <option value="">Todos los Clientes</option>
-                        {stores.map((store) => (
-                            <option key={store.id} value={store.id}>
-                                {store.nombre}
-                            </option>
-                        ))}
-                    </select>
+                <div key={currentMall?.id}>
+                    <CubeClientPicker stores={stores} value={selectedLocal} onChange={setSelectedLocal} />
                 </div>
 
                 <div>

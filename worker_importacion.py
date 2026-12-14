@@ -613,6 +613,8 @@ def _resolve_worker_processing_outcome(count: int, errors: list, stats: Optional
         )
     )
     stats["processing_error_count"] = processing_error_count
+    if stats.get("outside_period") and not count and not errors and not duplicate_skipped:
+        return "no_encontrado", "Sin ventas en el periodo seleccionado.", False
     if isinstance(count, int) and (count > 0 or duplicate_skipped > 0):
         has_partial_result = processing_error_count > 0 or (count > 0 and duplicate_skipped > 0)
         estado = "parcial" if has_partial_result else "exito"
@@ -865,6 +867,30 @@ def _flatten_json_record(record: Dict[str, Any], prefix: str = "") -> Dict[str, 
     return flattened
 
 
+def ftp_sale_period(config: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Inclusive sale dates, using the same local calendar as API imports."""
+    protocol = str(config.get("protocolo") or config.get("sftp_protocol") or "").strip().upper()
+    if protocol not in {"FTP", "SFTP"}:
+        return None
+    constants = config.get("constants_config") or config.get("constants") or {}
+    mode = constants.get("_ftp_date_mode") or "all"
+    if mode == "all":
+        return None
+    if mode in ("today", "yesterday", "current_month", "last_30_days"):
+        return _generic_webservice_date_range({}, {"_webservice_date_mode": mode})
+    if mode != "custom":
+        raise ValueError("Periodo FTP/SFTP no válido.")
+    start = str(constants.get("_ftp_start_date") or "")
+    end = str(constants.get("_ftp_end_date") or "")
+    try:
+        valid = date.fromisoformat(start).isoformat() == start and date.fromisoformat(end).isoformat() == end
+    except ValueError:
+        valid = False
+    if not valid or start > end:
+        raise ValueError("Rango FTP/SFTP no válido. Revisa las fechas de inicio y fin.")
+    return start, end
+
+
 def process_file_logic(config, filename, content):
     """
     Process file content (CSV or JSON) and insert to database.
@@ -954,6 +980,7 @@ def process_file_logic(config, filename, content):
             else []
         )
         stats["moving_window_mode"] = moving_window_mode
+        period = ftp_sale_period(config)
         import_cutoff_date = _parse_import_cutoff_date(config.get("fecha_corte_importacion"))
         configured_local_code = (
             config.get('codigo_interno')
@@ -1006,6 +1033,10 @@ def process_file_logic(config, filename, content):
                 if fecha_venta_raw and not fecha_venta:
                      detalles.append({"linea": line_no, "error": f"Formato de fecha inválido: {fecha_venta_raw}"})
                      continue
+
+                if period and fecha_venta and not period[0] <= fecha_venta <= period[1]:
+                    stats["outside_period"] = stats.get("outside_period", 0) + 1
+                    continue
 
                 if _is_import_date_closed(fecha_venta, import_cutoff_date):
                     detalles.append({
@@ -1061,7 +1092,8 @@ def process_file_logic(config, filename, content):
                     })
                     continue
 
-                if moving_window_mode and not factura_no:
+                # Retained files can be read again. Require the existing deduplication key.
+                if (moving_window_mode or period) and not factura_no:
                     detalles.append({"linea": line_no, "error": "Datos incompletos (ID_Documento o No. Factura faltante)"})
                     continue
                 
@@ -3421,11 +3453,30 @@ def _sort_ftp_pending_files(pending_files: list, config: Dict[str, Any]) -> None
     pending_files.sort(reverse=_remote_file_order(config) == "newest")
 
 
+# Partially selected files stay in place. Resume the next bounded batch past
+# them so the same first 20 files cannot hide later sales on every worker run.
+_ftp_resume_names = {}
+
+
+def _ftp_batch(files, config, period, limit):
+    key = (config.get("mall_id"), config.get("id"))
+    resume = _ftp_resume_names.pop(key, None)
+    if not period or len(files) <= limit:
+        return files[:limit]
+    if resume:
+        index = next((i for i, f in enumerate(files) if getattr(f, "filename", f) == resume), 0)
+        files = files[index:] + files[:index]
+    _ftp_resume_names[key] = getattr(files[limit], "filename", files[limit])
+    return files[:limit]
+
+
 def process_local_files(config):
     protocol = str(config.get("sftp_protocol", "SFTP") or "SFTP").strip().upper()
     if protocol in {"API", "WEBSERVICE"}:
         return process_webservice_import(config)
 
+    # Reject invalid saved periods before connecting or marking any source file.
+    period = ftp_sale_period(config)
     host = config.get("sftp_host")
     port = config.get("sftp_port", 22)
     user = config.get("sftp_user")
@@ -3495,7 +3546,7 @@ def process_local_files(config):
             total_pending = len(pending_files)
             
             # 3. BATCHING
-            batch_files = pending_files[:MAX_FILES_PER_BATCH]
+            batch_files = _ftp_batch(pending_files, config, period, MAX_FILES_PER_BATCH)
             
             if total_pending == 0:
                 logger.info(f"📍 {config['nombre']}: No hay archivos pendientes.")
@@ -3537,7 +3588,9 @@ def process_local_files(config):
 
                     estado, mensaje, insert_confirmed = _resolve_worker_processing_outcome(count, errors, stats)
 
-                    if insert_confirmed:
+                    if stats.get("outside_period"):
+                        mensaje += f" {stats['outside_period']} filas fuera del periodo. Archivo conservado."
+                    if insert_confirmed or stats.get("outside_period"):
                         insert_load_log(
                             config['nombre'], filename, estado, mensaje, batch_id, errors,
                             mall_id=config.get("mall_id"),
@@ -3547,6 +3600,9 @@ def process_local_files(config):
                             error_count=int((stats or {}).get("processing_error_count") or 0),
                             metadata={"source": "worker_auto_import", **(stats or {})},
                         )
+                        if stats.get("outside_period"):
+                            processed_count += int(count > 0)
+                            continue
                         if post_action == "RENOMBRAR_BACKUP":
                             handle_post_process_sftp(
                                 sftp,
@@ -3583,7 +3639,7 @@ def process_local_files(config):
                         error_count=max(1, int((stats or {}).get("processing_error_count") or len(errors))),
                         metadata={"source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
                     )
-                    if not download_complete:
+                    if not download_complete or stats.get("outside_period"):
                         # A transfer failure says nothing about file validity. Keep
                         # its name so the next scheduled execution can retry it.
                         continue
@@ -3655,7 +3711,7 @@ def process_local_files(config):
             total_pending = len(pending_files)
             
             # 3. BATCHING
-            batch_files = pending_files[:MAX_FILES_PER_BATCH]
+            batch_files = _ftp_batch(pending_files, config, period, MAX_FILES_PER_BATCH)
             
             if total_pending == 0:
                 logger.info(f"📍 {config['nombre']}: No hay archivos pendientes.")
@@ -3698,7 +3754,9 @@ def process_local_files(config):
 
                     estado, mensaje, insert_confirmed = _resolve_worker_processing_outcome(count, errors, stats)
 
-                    if insert_confirmed:
+                    if stats.get("outside_period"):
+                        mensaje += f" {stats['outside_period']} filas fuera del periodo. Archivo conservado."
+                    if insert_confirmed or stats.get("outside_period"):
                         insert_load_log(
                             config['nombre'], filename, estado, mensaje, batch_id, errors,
                             mall_id=config.get("mall_id"),
@@ -3708,6 +3766,9 @@ def process_local_files(config):
                             error_count=int((stats or {}).get("processing_error_count") or 0),
                             metadata={"source": "worker_auto_import", **(stats or {})},
                         )
+                        if stats.get("outside_period"):
+                            processed_count += int(count > 0)
+                            continue
                         if post_action == "RENOMBRAR_BACKUP":
                             handle_post_process_ftp(
                                 ftp,
@@ -3741,7 +3802,7 @@ def process_local_files(config):
                         error_count=max(1, int((stats or {}).get("processing_error_count") or len(errors))),
                         metadata={"source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
                     )
-                    if not download_complete:
+                    if not download_complete or stats.get("outside_period"):
                         # Retry incomplete downloads on the next scheduled run.
                         continue
                     try:

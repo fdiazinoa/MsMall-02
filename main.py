@@ -39,6 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from worker_importacion import (
+    ftp_sale_period,
     api_provider_name,
     fetch_bundaberg_sales,
     fetch_cookieontop_sales,
@@ -1989,13 +1990,17 @@ def _is_import_date_closed(sale_date: str, cutoff_date: Optional[str]) -> bool:
     return bool(sale_date and cutoff_date and sale_date <= cutoff_date)
 
 
-def process_file_content(content: str, filename: str, config: Dict[str, Any], batch_id: str, mall_id: str = None, *, dry_run: bool = False):
+def process_file_content(
+    content: str, filename: str, config: Dict[str, Any], batch_id: str, mall_id: str = None,
+    *, dry_run: bool = False, period_stats: Optional[Dict[str, int]] = None,
+):
     """
     Parses content based on config mapping and inserts into Supabase 'ventas' table.
     Returns (success_count, errors_list).
     """
     mapping = config.get("mapping", {})
     constants = config.get("constants", {})
+    period = ftp_sale_period(config)
     decimal_separator = constants.get("_decimal_separator", ".")
     import_cutoff_date = _parse_import_cutoff_date(config.get("fecha_corte_importacion"))
     tipo_archivo = config.get("tipo_archivo", "CSV").upper()
@@ -2223,6 +2228,11 @@ def process_file_content(content: str, filename: str, config: Dict[str, Any], ba
                     errors.append({"linea": line_no, "error": f"Formato de fecha inválido: {raw_date}"})
                     continue
 
+                if period and not period[0] <= normalized_date <= period[1]:
+                    if period_stats is not None:
+                        period_stats["outside_period"] = period_stats.get("outside_period", 0) + 1
+                    continue
+
                 if _is_import_date_closed(record["fecha_venta"], import_cutoff_date):
                     errors.append({
                         "linea": line_no,
@@ -2265,6 +2275,10 @@ def process_file_content(content: str, filename: str, config: Dict[str, Any], ba
                         if values:
                             record[sys_field] = separator.join(values)
                 
+                if period and not str(record.get("factura_numero") or "").strip():
+                    errors.append({"linea": line_no, "error": "Falta el número de factura para identificar la venta."})
+                    continue
+
                 # Ensure numeric types
                 for num_field in ['total_bruto', 'total_impuestos', 'total_neto']:
                     record[num_field] = _parse_mapped_decimal(
@@ -4912,6 +4926,10 @@ async def _execute_manual_endpoint_impl(
         ruta_remota = config_data.get("ruta_remota") or config_data.get("sftp_path", ".")
         protocolo = config_data.get("protocolo") or config_data.get("sftp_protocol", "SFTP")
         source_filename = req.filename
+        try:
+            period = ftp_sale_period(config_data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if _is_webservice_protocol(protocolo):
             result = await asyncio.to_thread(process_webservice_import, config_data, write_load_log=False)
@@ -5126,13 +5144,16 @@ async def _execute_manual_endpoint_impl(
                 "renaming_error": renaming_error
             })
 
+        period_stats = {}
         registros_exito, detalles_errores = process_file_content(
             content,
             source_filename,
             config_data,
             batch_id,
-            config_data.get("mall_id")
+            config_data.get("mall_id"),
+            **({"period_stats": period_stats} if period else {}),
         )
+        excluded = period_stats.get("outside_period", 0)
 
         no_data_detected = (registros_exito == 0 and not detalles_errores)
         if no_data_detected:
@@ -5143,6 +5164,11 @@ async def _execute_manual_endpoint_impl(
             mensaje = f"Importación manual completada. {registros_exito} registros cargados."
             if detalles_errores:
                 mensaje += f" Se encontraron {len(detalles_errores)} errores de validación/mapeo."
+
+        if excluded:
+            if no_data_detected:
+                mensaje = "Sin ventas en el periodo seleccionado."
+            mensaje += f" {excluded} filas fuera del periodo. Archivo conservado."
 
         # 4. Registrar Log en Monitor
         insert_load_log(
@@ -5157,7 +5183,7 @@ async def _execute_manual_endpoint_impl(
             canal=protocolo,
             records_processed=registros_exito,
             error_count=len(detalles_errores or []),
-            metadata={"source": execution_source},
+            metadata={"source": execution_source, **period_stats},
         )
         _record_manual_execution(config_data, source=execution_source)
 
@@ -5174,13 +5200,19 @@ async def _execute_manual_endpoint_impl(
         target_prefix = "PR_" if (isinstance(registros_exito, int) and registros_exito > 0) else "ERR_"
         renaming_error = None
         try:
-            _rename_source_file(target_prefix)
+            if not excluded:
+                _rename_source_file(target_prefix)
         except Exception as rename_err:
             renaming_error = str(rename_err)
             logger.error(f"Error al renombrar archivo pos-importación ({target_prefix}): {rename_err}")
             mensaje += f" (Advertencia: No se pudo renombrar el archivo: {rename_err})"
 
-        final_status = "partial" if estado == "parcial" else ("success" if registros_exito > 0 else "error")
+        if estado == "parcial":
+            final_status = "partial"
+        elif registros_exito > 0 or (excluded and no_data_detected):
+            final_status = "success"
+        else:
+            final_status = "error"
         return _cache_and_return({
             "status": final_status,
             "message": mensaje,

@@ -592,3 +592,36 @@ def test_dashboard_groups_sales_by_business_type_and_rubro(monkeypatch):
             "participacion": 150.0 / 450.0 * 100,
         },
     ]
+
+
+def test_manual_ftp_period_preserves_source_and_respects_closed_dates(monkeypatch):
+    main = _load_main(monkeypatch)
+    db = _FakeSupabase({"locales": [{"id": "local", "codigo_interno": "L001", "mall_id": "mall"}]})
+    monkeypatch.setattr(main, "supabase", db)
+    headers = "factura_numero,fecha_venta,local_codigo,total_bruto,total_impuestos,total_neto"
+    content = (headers + "\n1,2026-03-01,L001,100,18,82\n2,2026-03-02,L001,100,18,82\n"
+               "3,2026-03-03,L001,100,18,82\n").encode()
+    config = {"id": "local", "nombre": "Test", "mall_id": "mall", "sftp_protocol": "FTP",
+              "mapping_config": {key: key for key in headers.split(",")},
+              "constants_config": {"_ftp_date_mode": "custom", "_ftp_start_date": "2026-03-01",
+                                   "_ftp_end_date": "2026-03-02"}, "fecha_corte_importacion": "2026-03-01"}
+    monkeypatch.setattr(main, "_load_local_config_with_access", lambda *a: config)
+    monkeypatch.setattr(main, "_ftp_enter_target_dir", lambda *a: ".")
+    monkeypatch.setattr(main, "_download_ftp_file_bytes", lambda **kw: (content, "ventas.csv"))
+    connections = []
+    def connect(*args):
+        connections.append(True)
+        return SimpleNamespace(quit=lambda: None)
+    monkeypatch.setattr(main, "get_ftp_client", connect)
+    for name in ("insert_load_log", "_record_manual_execution", "_reactivate_local_after_success"):
+        monkeypatch.setattr(main, name, lambda *a, **kw: None)
+    async def risk(*a, **kw):
+        return {}
+    monkeypatch.setattr(main, "_run_local_risk_analysis_async", risk)
+    request = main.ExecuteManualRequest(config_id="local", filename="ventas.csv")
+    result = asyncio.run(main._execute_manual_endpoint_impl(request, operator_ctx={"id": "user"}))
+    assert result["records_processed"] == 1
+    assert "periodo cerrado" in result["errors"][0]["error"]
+    assert "Archivo conservado" in result["message"]
+    assert [row["fecha"] for row in db.upserts] == ["2026-03-02"]
+    assert len(connections) == 1

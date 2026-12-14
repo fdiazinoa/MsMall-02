@@ -1020,3 +1020,75 @@ def test_worker_failed_download_remains_pending_and_next_run_succeeds(monkeypatc
             ("Ventas kryolan2026-07-16.txt", "PR_Ventas kryolan2026-07-16.txt")
         ]
         assert logs[-1][2] == "exito"
+
+
+def test_ftp_period_uses_api_calendar_and_validates_custom_dates(monkeypatch):
+    from datetime import datetime
+    import pytest
+
+    worker = _load_worker(monkeypatch)
+    monkeypatch.setattr(worker, "_now_local", lambda: datetime(2026, 3, 1, 0, 1))
+    constants = {}
+    config = {"sftp_protocol": "FTP", "constants_config": constants}
+    assert worker.ftp_sale_period(config) is None
+    for mode, expected in {
+        "all": None,
+        "today": ("2026-03-01", "2026-03-01"),
+        "yesterday": ("2026-02-28", "2026-02-28"),
+        "current_month": ("2026-03-01", "2026-03-01"),
+        "last_30_days": ("2026-01-31", "2026-03-01"),
+    }.items():
+        constants["_ftp_date_mode"] = mode
+        assert worker.ftp_sale_period(config) == expected
+    constants["_ftp_date_mode"] = "custom"
+    for start, end in [("", ""), ("2026-02-29", "2026-03-01"), ("2026-03-02", "2026-03-01")]:
+        constants.update(_ftp_start_date=start, _ftp_end_date=end)
+        with pytest.raises(ValueError, match="Rango"):
+            worker.ftp_sale_period(config)
+    for protocol in ("API", "WEBSERVICE", "LOCAL"):
+        assert worker.ftp_sale_period({**config, "sftp_protocol": protocol}) is None
+
+
+def test_ftp_period_retains_mixed_files_and_skips_unselected_sales(monkeypatch):
+    worker = _load_worker(monkeypatch)
+    content = (
+        b"factura_numero,fecha_venta,total_bruto,total_impuestos,total_neto\n"
+        b"a,2026-06-01,100,18,82\nb,2026-06-02,100,18,82\n"
+        b"c,2026-06-03,100,18,82\nd,2026-06-04,100,18,82\n"
+    )
+    actions = []
+    logs = []
+    monkeypatch.setattr(worker, "insert_load_log", lambda *a, **kw: logs.append(kw))
+    monkeypatch.setattr(worker, "run_local_risk_analysis_if_possible", lambda *a, **kw: None)
+    for protocol in ("FTP", "SFTP"):
+        db = _FakeWorkerSupabase()
+        monkeypatch.setattr(worker, "supabase", db)
+        ftp = SimpleNamespace(cwd=lambda path: None, nlst=lambda: ["sales.csv"],
+                              retrbinary=lambda cmd, write: write(content), quit=lambda: None)
+        sftp = _FakeSFTP({"sales.csv": content})
+        monkeypatch.setattr(worker, "get_ftp_client", lambda *a: ftp)
+        monkeypatch.setattr(worker, "get_sftp_client", lambda *a: (_FakeSSH(), sftp))
+        monkeypatch.setattr(worker, "handle_post_process_ftp", lambda *a, **kw: actions.append(a))
+        monkeypatch.setattr(worker, "handle_post_process_sftp", lambda *a, **kw: actions.append(a))
+        constants = {"_ftp_date_mode": "custom", "_ftp_start_date": "2026-06-02", "_ftp_end_date": "2026-06-03"}
+        config = {"sftp_protocol": protocol, "id": "id", "mall_id": "mall", "nombre": "test",
+                  "constants_config": constants, "accion_post_procesado": "ELIMINAR"}
+        worker.process_local_files(config)
+        assert logs[-1]["metadata"]["outside_period"] == 2
+        worker.process_local_files(config)
+        assert [row["factura_no"] for row in db.tables["ventas"]] == ["b", "c"]
+        constants.update(_ftp_start_date="2026-06-05", _ftp_end_date="2026-06-05")
+        worker.process_local_files(config)
+        assert logs[-1]["metadata"]["outside_period"] == 4
+        assert logs[-1]["records_processed"] == 0
+        assert not actions
+
+
+def test_filtered_batches_advance_past_retained_files(monkeypatch):
+    worker = _load_worker(monkeypatch)
+    files = [str(i) for i in range(22)]
+    config = {"mall_id": "mall", "id": "local"}
+    period = ("2026-01-01", "2026-01-01")
+    assert worker._ftp_batch(files, config, period, 20) == files[:20]
+    assert worker._ftp_batch(files, config, period, 20)[:2] == files[20:]
+    assert worker._ftp_batch(files, config, None, 20) == files[:20]

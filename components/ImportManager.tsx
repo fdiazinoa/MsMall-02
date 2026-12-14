@@ -162,12 +162,15 @@ const studioGDateModes = [
   { id: 'custom', label: 'Rango' }
 ] as const;
 
-const getInvuposRangeError = (config: ImportConfig) => {
-  if (config.protocolo !== 'API' || getApiProvider(config) !== 'invupos' || config.constants?.[invuposDateModeKey] !== 'custom') {
-    return null;
-  }
-  const start = config.constants?.[invuposStartDateKey];
-  const end = config.constants?.[invuposEndDateKey];
+const ftpDateModes = [{ id: 'all', label: 'Sin filtro' }, ...studioGDateModes];
+const isFtp = (config: ImportConfig) => ['FTP', 'SFTP'].includes(config.protocolo);
+
+const getImportRangeError = (config: ImportConfig) => {
+  const ftp = isFtp(config);
+  if (!ftp && (config.protocolo !== 'API' || getApiProvider(config) !== 'invupos')) return null;
+  if (config.constants?.[ftp ? '_ftp_date_mode' : invuposDateModeKey] !== 'custom') return null;
+  const start = config.constants?.[ftp ? '_ftp_start_date' : invuposStartDateKey];
+  const end = config.constants?.[ftp ? '_ftp_end_date' : invuposEndDateKey];
   if (!start || !end || !isValidIsoCalendarDate(start) || !isValidIsoCalendarDate(end)) {
     return 'Selecciona una fecha de inicio y una fecha de fin válidas.';
   }
@@ -401,13 +404,14 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
   const [editingConfig, setEditingConfig] = useState<ImportConfig>(createDefaultImportConfig());
   const selectedApiProvider = getApiProvider(editingConfig);
   const isInvuposApi = editingConfig.protocolo === 'API' && selectedApiProvider === 'invupos';
-  const apiDateModeKey = isInvuposApi ? invuposDateModeKey : studioGDateModeKey;
-  const apiStartDateKey = isInvuposApi ? invuposStartDateKey : studioGStartDateKey;
-  const apiEndDateKey = isInvuposApi ? invuposEndDateKey : studioGEndDateKey;
+  const ftp = isFtp(editingConfig);
+  const apiDateModeKey = ftp ? '_ftp_date_mode' : isInvuposApi ? invuposDateModeKey : studioGDateModeKey;
+  const apiStartDateKey = ftp ? '_ftp_start_date' : isInvuposApi ? invuposStartDateKey : studioGStartDateKey;
+  const apiEndDateKey = ftp ? '_ftp_end_date' : isInvuposApi ? invuposEndDateKey : studioGEndDateKey;
   const configuredApiDateMode = editingConfig.constants?.[apiDateModeKey];
   const apiDateMode = isInvuposApi && (!configuredApiDateMode || configuredApiDateMode === 'all')
     ? 'today'
-    : configuredApiDateMode || 'yesterday';
+    : configuredApiDateMode || (ftp ? 'all' : 'yesterday');
 
   useEffect(() => {
     previewVersion.current += 1;
@@ -974,7 +978,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
 
   const handleTestConnection = async () => {
     if (testingConnection) return;
-    const rangeError = getInvuposRangeError(editingConfig);
+    const rangeError = getImportRangeError(editingConfig);
     if (rangeError) {
       alert(rangeError);
       return;
@@ -1126,9 +1130,9 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
       }
     }
 
-    const invuposRangeError = getInvuposRangeError(editingConfig);
-    if (invuposRangeError) {
-      alert(invuposRangeError);
+    const importRangeError = getImportRangeError(editingConfig);
+    if (importRangeError) {
+      alert(importRangeError);
       return;
     }
     if (editingConfig.protocolo === 'API' && !isInvuposApi && apiDateMode === 'custom') {
@@ -1354,7 +1358,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
       alert('Selecciona el local existente antes de procesar el WebService.');
       return;
     }
-    const rangeError = getInvuposRangeError(editingConfig) || getWebserviceRangeValidationError(editingConfig);
+    const rangeError = getImportRangeError(editingConfig) || getWebserviceRangeValidationError(editingConfig);
     if (rangeError) {
       alert(rangeError);
       return;
@@ -2509,17 +2513,22 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                           onChange={e => setEditingConfig({ ...editingConfig, ruta_remota: e.target.value })}
                         />
                       </div>
+                    </>
+                  )}
+                  {(editingConfig.protocolo === 'API' || ftp) && (
                       <div className="rounded-2xl border border-cyan-100 bg-cyan-50/70 p-4 space-y-4">
                         <div>
-                          <p className="text-[10px] font-black uppercase tracking-widest text-cyan-700">Periodo de consulta API</p>
+                          <p className="text-[10px] font-black uppercase tracking-widest text-cyan-700">{ftp ? 'Periodo de ventas FTP/SFTP' : 'Periodo de consulta API'}</p>
                           <p className="text-xs text-cyan-700 mt-1">
-                            {isInvuposApi
+                            {ftp
+                              ? 'Filtra por fecha de venta al importar. Si quedan filas fuera del periodo, el archivo se conserva sin renombrar ni eliminar.'
+                              : isInvuposApi
                               ? 'InvuPOS consulta el histórico por fecha de cierre. Los rangos de varios meses se consultan mes por mes.'
                               : `Define qué fechas pedirá ${selectedApiProvider === 'ventas_plazas' ? 'Ventas Plazas' : selectedApiProvider === 'cookieontop' ? 'CookieOnTop' : selectedApiProvider === 'bundaberg' ? 'Bundaberg' : 'Studio G'} al procesar esta conexión.`}
                           </p>
                         </div>
                         <div className="grid grid-cols-2 gap-2">
-                          {studioGDateModes.map((mode) => (
+                          {(ftp ? ftpDateModes : studioGDateModes).map((mode) => (
                             <button
                               key={mode.id}
                               type="button"
@@ -2571,7 +2580,6 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                           </div>
                         )}
                       </div>
-                    </>
                   )}
                   {hasWebserviceDateRange && (
                     <div className="rounded-2xl border border-cyan-100 bg-cyan-50/70 p-4 space-y-4">

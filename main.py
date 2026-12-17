@@ -38,11 +38,13 @@ import stat
 import urllib.error
 import urllib.parse
 import urllib.request
+from services.beauty_korean_service import ENDPOINT as BEAUTY_KOREAN_ENDPOINT
 from services.tmpos_service import ENDPOINT as TMPOS_ENDPOINT
 from worker_importacion import (
     ftp_sale_period,
     api_provider_name,
     fetch_bundaberg_sales,
+    fetch_beauty_korean_sales,
     fetch_tmpos_sales,
     fetch_cookieontop_sales,
     fetch_ventas_plazas_sales,
@@ -2867,6 +2869,8 @@ def _test_remote_connection_sync(
                 }
             if provider == "ventas_plazas":
                 rows, _ = fetch_ventas_plazas_sales(api_config)
+            elif provider == "beauty_korean":
+                rows, _ = fetch_beauty_korean_sales(api_config)
             elif provider == "tmpos":
                 rows, _ = fetch_tmpos_sales(api_config)
             elif provider == "cookieontop":
@@ -2878,6 +2882,7 @@ def _test_remote_connection_sync(
             duration = time.time() - start_time
             provider_label = (
                 "Ventas Plazas" if provider == "ventas_plazas"
+                else "Beauty Korean" if provider == "beauty_korean"
                 else "TMPos" if provider == "tmpos"
                 else "CookieOnTop" if provider == "cookieontop"
                 else "Bundaberg" if provider == "bundaberg" else "Studio G"
@@ -2963,6 +2968,11 @@ def _api_config_from_remote_request(
                 "_invupos_end_date": req.invupos_end_date,
             },
         }
+    if provider == "beauty_korean" or req.host.rstrip("/") == BEAUTY_KOREAN_ENDPOINT:
+        config = _studio_g_config_from_remote_request(req, fecha_inicio, fecha_fin)
+        config.update(id="beauty-korean-preview", nombre="Beauty Korean API")
+        config["constants_config"]["provider"] = "beauty_korean"
+        return config
     if provider == "tmpos" or req.host.rstrip("/") == TMPOS_ENDPOINT:
         config = _studio_g_config_from_remote_request(req, fecha_inicio, fecha_fin)
         config.update(id="tmpos-preview", nombre="TMPos API")
@@ -3017,10 +3027,15 @@ def _api_preview_rows(req: RemoteRequest) -> List[Dict[str, Any]]:
             "total_neto": None,
             "estado_api": "Sin ventas disponibles; esquema normalizado InvuPOS",
         }]
-    if provider in {"cookieontop", "tmpos"}:
+    invoice_fetchers = {
+        "cookieontop": fetch_cookieontop_sales,
+        "tmpos": fetch_tmpos_sales,
+        "beauty_korean": fetch_beauty_korean_sales,
+    }
+    if provider in invoice_fetchers:
         # Preview a closed day first; never fabricate sample sales.
         previous = (datetime.now(ZoneInfo("America/Santo_Domingo")).date() - timedelta(days=1)).isoformat()
-        fetch = fetch_tmpos_sales if provider == "tmpos" else fetch_cookieontop_sales
+        fetch = invoice_fetchers[provider]
         rows, _ = fetch(_api_config_from_remote_request(req, previous, previous))
         return rows
     if provider != "bundaberg":
@@ -3222,6 +3237,7 @@ def _list_remote_files_sync(req: RemoteRequest):
                         "WEBSERVICE_API"
                         if protocol == "WEBSERVICE"
                         else "VENTAS_PLAZAS_API" if provider == "ventas_plazas"
+                        else "BEAUTY_KOREAN_API" if provider == "beauty_korean"
                         else "TMPOS_API" if provider == "tmpos"
                         else "COOKIEONTOP_API" if provider == "cookieontop"
                         else "INVUPOS_API" if provider == "invupos"
@@ -4697,6 +4713,7 @@ def _list_remote_files(config: Dict[str, Any]):
                 "WEBSERVICE_API"
                 if protocol == "WEBSERVICE"
                 else "VENTAS_PLAZAS_API" if provider == "ventas_plazas"
+                else "BEAUTY_KOREAN_API" if provider == "beauty_korean"
                 else "TMPOS_API" if provider == "tmpos"
                 else "COOKIEONTOP_API" if provider == "cookieontop"
                 else "INVUPOS_API" if provider == "invupos"

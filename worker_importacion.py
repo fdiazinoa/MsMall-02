@@ -35,6 +35,7 @@ from services.missing_days_email_service import run_missing_days_email_scheduler
 from services.copilot_scheduled_tasks_service import run_copilot_scheduled_tasks
 from services.import_backup_schedule_service import ImportBackupScheduleService
 from services.sensitive_ops_service import sanitize_error_text
+from services.beauty_korean_service import is_beauty_korean_config, fetch_sales as fetch_beauty_korean_records
 from services.tmpos_service import is_tmpos_config, fetch_sales as fetch_tmpos_records
 from services.cookieontop_service import is_cookieontop_config, fetch_sales as fetch_cookieontop_records
 from services.operations_agent_service import OperationsAgentWorker
@@ -1766,6 +1767,8 @@ def api_provider_name(config: Dict[str, Any]) -> str:
         return "ventas_plazas"
     if _is_invupos_config(config):
         return "invupos"
+    if is_beauty_korean_config(config):
+        return "beauty_korean"
     if is_tmpos_config(config):
         return "tmpos"
     if is_cookieontop_config(config):
@@ -2987,6 +2990,10 @@ def _fetch_invoice_sales(config: Dict[str, Any], label, fetch_records) -> Tuple[
     return fetch_records(normalized, start, end)
 
 
+def fetch_beauty_korean_sales(config):
+    return _fetch_invoice_sales(config, "Beauty Korean", fetch_beauty_korean_records)
+
+
 def fetch_tmpos_sales(config):
     return _fetch_invoice_sales(config, "TMPos", fetch_tmpos_records)
 
@@ -3433,6 +3440,8 @@ def process_webservice_import(config: Dict[str, Any], *, write_load_log: bool = 
         return process_ventas_plazas_api(normalized, write_load_log=write_load_log)
     if protocol == "API" and _is_invupos_config(normalized):
         return process_invupos_api(normalized, write_load_log=write_load_log)
+    if protocol == "API" and is_beauty_korean_config(normalized):
+        return _process_invoice_api(normalized, "beauty_korean", "Beauty Korean", fetch_beauty_korean_sales, write_load_log)
     if protocol == "API" and is_tmpos_config(normalized):
         return _process_invoice_api(normalized, "tmpos", "TMPos", fetch_tmpos_sales, write_load_log)
     if protocol == "API" and is_cookieontop_config(normalized):

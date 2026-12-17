@@ -38,10 +38,12 @@ import stat
 import urllib.error
 import urllib.parse
 import urllib.request
+from services.tmpos_service import ENDPOINT as TMPOS_ENDPOINT
 from worker_importacion import (
     ftp_sale_period,
     api_provider_name,
     fetch_bundaberg_sales,
+    fetch_tmpos_sales,
     fetch_cookieontop_sales,
     fetch_ventas_plazas_sales,
     fetch_generic_webservice_records,
@@ -2865,6 +2867,8 @@ def _test_remote_connection_sync(
                 }
             if provider == "ventas_plazas":
                 rows, _ = fetch_ventas_plazas_sales(api_config)
+            elif provider == "tmpos":
+                rows, _ = fetch_tmpos_sales(api_config)
             elif provider == "cookieontop":
                 rows, _ = fetch_cookieontop_sales(api_config)
             elif provider == "bundaberg":
@@ -2874,6 +2878,7 @@ def _test_remote_connection_sync(
             duration = time.time() - start_time
             provider_label = (
                 "Ventas Plazas" if provider == "ventas_plazas"
+                else "TMPos" if provider == "tmpos"
                 else "CookieOnTop" if provider == "cookieontop"
                 else "Bundaberg" if provider == "bundaberg" else "Studio G"
             )
@@ -2958,6 +2963,11 @@ def _api_config_from_remote_request(
                 "_invupos_end_date": req.invupos_end_date,
             },
         }
+    if provider == "tmpos" or req.host.rstrip("/") == TMPOS_ENDPOINT:
+        config = _studio_g_config_from_remote_request(req, fecha_inicio, fecha_fin)
+        config.update(id="tmpos-preview", nombre="TMPos API")
+        config["constants_config"]["provider"] = "tmpos"
+        return config
     if provider == "cookieontop" or req.host.rstrip("/") in {"https://api.citrus.com.do/cookieontop", "https://api.citrus.com.do/cookieontop/ventas"}:
         config = _studio_g_config_from_remote_request(req, fecha_inicio, fecha_fin)
         config.update(id="cookieontop-preview", nombre="CookieOnTop API")
@@ -3007,10 +3017,11 @@ def _api_preview_rows(req: RemoteRequest) -> List[Dict[str, Any]]:
             "total_neto": None,
             "estado_api": "Sin ventas disponibles; esquema normalizado InvuPOS",
         }]
-    if api_provider_name(provider_config) == "cookieontop":
+    if provider in {"cookieontop", "tmpos"}:
         # Preview a closed day first; never fabricate sample sales.
         previous = (datetime.now(ZoneInfo("America/Santo_Domingo")).date() - timedelta(days=1)).isoformat()
-        rows, _ = fetch_cookieontop_sales(_api_config_from_remote_request(req, previous, previous))
+        fetch = fetch_tmpos_sales if provider == "tmpos" else fetch_cookieontop_sales
+        rows, _ = fetch(_api_config_from_remote_request(req, previous, previous))
         return rows
     if provider != "bundaberg":
         return _studio_g_preview_rows(req)
@@ -3211,6 +3222,7 @@ def _list_remote_files_sync(req: RemoteRequest):
                         "WEBSERVICE_API"
                         if protocol == "WEBSERVICE"
                         else "VENTAS_PLAZAS_API" if provider == "ventas_plazas"
+                        else "TMPOS_API" if provider == "tmpos"
                         else "COOKIEONTOP_API" if provider == "cookieontop"
                         else "INVUPOS_API" if provider == "invupos"
                         else "BUNDABERG_API" if provider == "bundaberg"
@@ -4685,6 +4697,7 @@ def _list_remote_files(config: Dict[str, Any]):
                 "WEBSERVICE_API"
                 if protocol == "WEBSERVICE"
                 else "VENTAS_PLAZAS_API" if provider == "ventas_plazas"
+                else "TMPOS_API" if provider == "tmpos"
                 else "COOKIEONTOP_API" if provider == "cookieontop"
                 else "INVUPOS_API" if provider == "invupos"
                 else "BUNDABERG_API" if provider == "bundaberg"

@@ -1,9 +1,10 @@
 """Citrus CookieOnTop: company-scoped Bearer authentication, invoice-level sales."""
-from datetime import date, time, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date, timedelta
 import re
 
 import httpx
+
+from services.invoice_mapping import map_invoice
 
 ENDPOINT = "https://api.citrus.com.do/cookieontop/ventas"
 MAX_RECORDS = 10000
@@ -16,45 +17,8 @@ def is_cookieontop_config(config):
     return provider == "cookieontop" or host in {ENDPOINT, ENDPOINT.removesuffix("/ventas")}
 
 
-def _fields(row):
-    if not isinstance(row, dict):
-        raise ValueError("CookieOnTop: factura invalida; se esperaba un objeto")
-    return {re.sub(r"[^a-z0-9]", "", str(k).lower()): v for k, v in row.items()}
-
-
-def _decimal(value, field):
-    try:
-        number = Decimal(str(value))
-        if not number.is_finite():
-            raise InvalidOperation
-        return number
-    except (InvalidOperation, ValueError):
-        raise ValueError(f"CookieOnTop: campo {field} ausente o invalido") from None
-
-
 def map_sale(config, raw):
-    row = _fields(raw)
-    identifier = str(row.get("idtransaccion") or "")
-    if not re.fullmatch(r"[1-9][0-9]*", identifier):
-        raise ValueError("CookieOnTop: id_transaccion ausente o invalido")
-    try:
-        day = date.fromisoformat(str(row.get("fecha"))).isoformat()
-        hour = time.fromisoformat(str(row["hora"])).isoformat() if row.get("hora") else None
-    except ValueError:
-        raise ValueError("CookieOnTop: fecha u hora invalida") from None
-    rate = _decimal(row.get("tasa"), "tasa")
-    if rate <= 0:
-        raise ValueError("CookieOnTop: tasa debe ser mayor que cero")
-    payload = {
-        "local_id": config.get("id"), "mall_id": config.get("mall_id"),
-        "fecha": day, "factura_no": f"COOKIEONTOP-{identifier}",
-        "comprobante": str(row.get("ncf") or "").strip() or None,
-        "hora_transaccion": hour,
-    }
-    # numserie identifies a customer, never an invoice. Transaction ID is stable.
-    for source, target in (("totalbruto", "total_bruto"), ("totalimpuestos", "total_impuestos"), ("totalneto", "total_neto")):
-        payload[target] = float((_decimal(row.get(source), source) * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-    return payload
+    return map_invoice(config, raw, "CookieOnTop")
 
 
 def fetch_sales(config, start, end):

@@ -35,6 +35,7 @@ from services.missing_days_email_service import run_missing_days_email_scheduler
 from services.copilot_scheduled_tasks_service import run_copilot_scheduled_tasks
 from services.import_backup_schedule_service import ImportBackupScheduleService
 from services.sensitive_ops_service import sanitize_error_text
+from services.tmpos_service import is_tmpos_config, fetch_sales as fetch_tmpos_records
 from services.cookieontop_service import is_cookieontop_config, fetch_sales as fetch_cookieontop_records
 from services.operations_agent_service import OperationsAgentWorker
 from analytics_service import run_local_risk_analysis
@@ -1765,6 +1766,8 @@ def api_provider_name(config: Dict[str, Any]) -> str:
         return "ventas_plazas"
     if _is_invupos_config(config):
         return "invupos"
+    if is_tmpos_config(config):
+        return "tmpos"
     if is_cookieontop_config(config):
         return "cookieontop"
     if _is_bundaberg_config(config):
@@ -2971,7 +2974,7 @@ def process_ventas_plazas_api(config: Dict[str, Any], *, write_load_log: bool = 
         }
 
 
-def fetch_cookieontop_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str]:
+def _fetch_invoice_sales(config: Dict[str, Any], label, fetch_records) -> Tuple[List[Dict[str, Any]], str]:
     normalized = dict(config)
     constants = dict(_webservice_constants(config))
     if not any(constants.get(k) for k in ("_studio_g_date_mode", "_api_date_mode", "_studio_g_fecha_inicio", "_api_fecha_inicio")):
@@ -2980,17 +2983,30 @@ def fetch_cookieontop_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]
     try:
         start, end = _bundaberg_date_range(normalized)
     except ValueError as exc:
-        raise ValueError(str(exc).replace("Bundaberg", "CookieOnTop")) from None
-    return fetch_cookieontop_records(normalized, start, end)
+        raise ValueError(str(exc).replace("Bundaberg", label)) from None
+    return fetch_records(normalized, start, end)
+
+
+def fetch_tmpos_sales(config):
+    return _fetch_invoice_sales(config, "TMPos", fetch_tmpos_records)
+
+
+def fetch_cookieontop_sales(config):
+    return _fetch_invoice_sales(config, "CookieOnTop", fetch_cookieontop_records)
 
 
 def process_cookieontop_api(config: Dict[str, Any], *, write_load_log: bool = True) -> Dict[str, Any]:
+    return _process_invoice_api(config, "cookieontop", "CookieOnTop", fetch_cookieontop_sales, write_load_log)
+
+
+def _process_invoice_api(config, provider, label, fetch_sales, write_load_log):
+    worker_source = f"worker_{provider}_api"
     config = _normalize_worker_import_config(config)
     inserted = skipped = 0
     rows = []
-    source = "CookieOnTop API"
+    source = f"{label} API"
     try:
-        rows, source = fetch_cookieontop_sales(config)
+        rows, source = fetch_sales(config)
         if rows and not supabase:
             raise ValueError("Supabase no configurado")
         # Atomic duplicate protection also covers concurrent/repeated imports.
@@ -3001,35 +3017,35 @@ def process_cookieontop_api(config: Dict[str, Any], *, write_load_log: bool = Tr
             inserted += count
             skipped += len(batch) - count
         status = "success"
-        message = f"API CookieOnTop: {inserted} ventas importadas, {skipped} duplicadas omitidas"
+        message = f"API {label}: {inserted} ventas importadas, {skipped} duplicadas omitidas"
         if not rows:
-            message = "API CookieOnTop: 0 ventas encontradas para el rango"
+            message = f"API {label}: 0 ventas encontradas para el rango"
         details = []
     except Exception as exc:
         status = "partial" if inserted else "error"
         # Never include provider response bodies/credentials in logs.
-        message = f"Fallo API CookieOnTop: {sanitize_error_text(exc)}"
-        details = [{"linea": 0, "tipo": "cookieontop_api_error", "error": message}]
+        message = f"Fallo API {label}: {sanitize_error_text(exc)}"
+        details = [{"linea": 0, "tipo": f"{provider}_api_error", "error": message}]
     result = {
         "ok": status != "error", "status": status, "message": message,
         "records_processed": inserted, "records_received": len(rows),
         "duplicate_skipped": skipped, "source_name": source, "canal": "API",
-        "provider": "cookieontop", "worker_source": "worker_cookieontop_api",
+        "provider": provider, "worker_source": worker_source,
         "processed_files": 1 if inserted or skipped else 0,
         "failed_files": len(details), "total_pending": len(rows),
         "batch_size": 1 if rows else 0, "details": details,
     }
     if write_load_log:
         insert_load_log(
-            config.get("nombre") or "CookieOnTop", source,
+            config.get("nombre") or label, source,
             {"success": "exito", "partial": "parcial", "error": "error"}[status],
             message, str(uuid.uuid4()), details,
             mall_id=config.get("mall_id"), local_id=config.get("id"), canal="API",
             records_processed=inserted, error_count=len(details),
-            metadata={"source": "worker_cookieontop_api", "records_received": len(rows), "duplicate_skipped": skipped},
+            metadata={"source": worker_source, "records_received": len(rows), "duplicate_skipped": skipped},
         )
         if inserted:
-            run_local_risk_analysis_if_possible(config, trigger="worker_cookieontop_api")
+            run_local_risk_analysis_if_possible(config, trigger=worker_source)
     return result
 
 
@@ -3417,6 +3433,8 @@ def process_webservice_import(config: Dict[str, Any], *, write_load_log: bool = 
         return process_ventas_plazas_api(normalized, write_load_log=write_load_log)
     if protocol == "API" and _is_invupos_config(normalized):
         return process_invupos_api(normalized, write_load_log=write_load_log)
+    if protocol == "API" and is_tmpos_config(normalized):
+        return _process_invoice_api(normalized, "tmpos", "TMPos", fetch_tmpos_sales, write_load_log)
     if protocol == "API" and is_cookieontop_config(normalized):
         return process_cookieontop_api(normalized, write_load_log=write_load_log)
     if protocol == "API" and _is_bundaberg_config(normalized):

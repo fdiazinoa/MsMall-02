@@ -61,6 +61,7 @@ const webserviceStartDateKey = '_webservice_start_date';
 const webserviceEndDateKey = '_webservice_end_date';
 const webserviceStartDateParamKey = '_webservice_start_date_param';
 const webserviceEndDateParamKey = '_webservice_end_date_param';
+const tmposEndpoint = 'https://api.tmposystem.com/api/prj_02b03faf537d36f0b710ce07c741b2e4/external-pos/invoices';
 const cookieontopEndpoint = 'https://api.citrus.com.do/cookieontop/ventas';
 const bundabergEndpoint = 'https://sibs2.com/api_agora_inv/';
 const invuposEndpoint = 'https://api6.invupos.com/invuApiPos/index.php';
@@ -148,6 +149,7 @@ const getApiProvider = (config: Partial<ImportConfig>) => {
   if (explicit === 'ventas_plazas') return 'ventas_plazas';
   if (['invupos', 'invu_pos', 'invu'].includes(explicit)) return 'invupos';
   if (String(config.host || '').toLowerCase().includes('invupos.com/invuapipos')) return 'invupos';
+  if (explicit === 'tmpos' || config.host === tmposEndpoint) return 'tmpos';
   if (explicit === 'cookieontop' || String(config.host || '').startsWith('https://api.citrus.com.do/cookieontop')) return 'cookieontop';
   if (['bundaberg', 'agora', 'agora_bundaberg'].includes(explicit)) return 'bundaberg';
   if (String(config.host || '').toLowerCase().includes('sibs2.com')) return 'bundaberg';
@@ -1168,7 +1170,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
       const existingApiConfig = configs.some(config => config.id === editingConfig.id && config.protocolo === 'API');
       if (!existingApiConfig && !tempPassword.trim() && !editingConfig.password?.trim()) {
         alert(
-          selectedApiProvider === 'ventas_plazas' ? 'Indica el token JWT de Ventas Plazas.' : selectedApiProvider === 'cookieontop' ? 'Indica el token Bearer de CookieOnTop.' : selectedApiProvider === 'invupos'
+          selectedApiProvider === 'ventas_plazas' ? 'Indica el token JWT de Ventas Plazas.' : selectedApiProvider === 'tmpos' ? 'Indica el token Bearer de TMPos.' : selectedApiProvider === 'cookieontop' ? 'Indica el token Bearer de CookieOnTop.' : selectedApiProvider === 'invupos'
             ? 'Indica la APIKEY de InvuPOS.'
             : selectedApiProvider === 'bundaberg'
               ? 'Indica la API key de Bundaberg.'
@@ -2345,14 +2347,14 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                               setEditingConfig({
                                 ...editingConfig,
                                 constants,
-                                host: provider === 'ventas_plazas' ? ventasPlazasEndpoint : provider === 'cookieontop' ? cookieontopEndpoint : provider === 'invupos'
+                                host: provider === 'tmpos' ? tmposEndpoint : provider === 'ventas_plazas' ? ventasPlazasEndpoint : provider === 'cookieontop' ? cookieontopEndpoint : provider === 'invupos'
                                   ? invuposEndpoint
                                   : provider === 'bundaberg'
                                     ? bundabergEndpoint
-                                    : ([bundabergEndpoint, invuposEndpoint, cookieontopEndpoint, ventasPlazasEndpoint].includes(editingConfig.host) ? 'https://alcagora.ddns.net' : editingConfig.host),
+                                    : ([bundabergEndpoint, invuposEndpoint, tmposEndpoint, cookieontopEndpoint, ventasPlazasEndpoint].includes(editingConfig.host) ? 'https://alcagora.ddns.net' : editingConfig.host),
                                 usuario: provider !== 'studio_g' ? '' : editingConfig.usuario,
                                 password: '',
-                                ruta_remota: provider === 'cookieontop' ? '' : provider === 'invupos'
+                                ruta_remota: provider === 'tmpos' ? '3' : provider === 'cookieontop' ? '' : provider === 'invupos'
                                   ? 'citas/viewAll'
                                   : provider === 'bundaberg' && (!editingConfig.ruta_remota || editingConfig.ruta_remota === '.')
                                     ? '8906'
@@ -2364,6 +2366,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                             <option value="studio_g">Studio G</option>
                             <option value="bundaberg">Bundaberg / Ágora</option>
                             <option value="invupos">InvuPOS</option>
+                            <option value="tmpos">Chocolate House / TMPos</option>
                             <option value="cookieontop">CookieOnTop / Citrus</option>
                           </select>
                         </div>
@@ -2381,6 +2384,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                               : editingConfig.protocolo === 'API'
                                 ? (selectedApiProvider === 'ventas_plazas' ? ventasPlazasEndpoint : selectedApiProvider === 'cookieontop' ? cookieontopEndpoint : selectedApiProvider === 'invupos' ? invuposEndpoint : selectedApiProvider === 'bundaberg' ? bundabergEndpoint : 'https://alcagora.ddns.net')
                               : 'sftp.tu-tienda.com'}
+                            readOnly={editingConfig.protocolo === 'API' && selectedApiProvider === 'tmpos'}
                             value={editingConfig.host}
                             onChange={e => setEditingConfig({ ...editingConfig, host: e.target.value })}
                           />
@@ -2458,7 +2462,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                         {editingConfig.protocolo === 'WEBSERVICE'
                           ? (isMalalaWebservice ? 'Autenticación dinámica MALALA' : 'Autenticación Bearer token')
                           : editingConfig.protocolo === 'API'
-                          ? (['cookieontop', 'ventas_plazas'].includes(selectedApiProvider) ? 'Autenticación Bearer token' : ['bundaberg', 'invupos'].includes(selectedApiProvider) ? 'Autenticación API key' : 'Autenticación Client Credentials')
+                          ? (['cookieontop', 'ventas_plazas', 'tmpos'].includes(selectedApiProvider) ? 'Autenticación Bearer token' : ['bundaberg', 'invupos'].includes(selectedApiProvider) ? 'Autenticación API key' : 'Autenticación Client Credentials')
                           : 'Credenciales de Acceso'}
                       </label>
                       <div className="space-y-3">
@@ -2484,7 +2488,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                               : editingConfig.protocolo === 'WEBSERVICE'
                                 ? (isMalalaWebservice ? 'Client Secret de MALALA' : 'Token Bearer del WebService')
                                 : editingConfig.protocolo === 'API'
-                                ? (selectedApiProvider === 'ventas_plazas' ? 'Token JWT de Ventas Plazas' : selectedApiProvider === 'cookieontop' ? 'Token Bearer de CookieOnTop' : selectedApiProvider === 'invupos' ? 'APIKEY de InvuPOS' : selectedApiProvider === 'bundaberg' ? 'API key de Bundaberg' : 'Client Secret')
+                                ? (selectedApiProvider === 'ventas_plazas' ? 'Token JWT de Ventas Plazas' : selectedApiProvider === 'tmpos' ? 'Token Bearer de TMPos' : selectedApiProvider === 'cookieontop' ? 'Token Bearer de CookieOnTop' : selectedApiProvider === 'invupos' ? 'APIKEY de InvuPOS' : selectedApiProvider === 'bundaberg' ? 'API key de Bundaberg' : 'Client Secret')
                                 : 'Contraseña o Frase de paso SSH'}
                             value={tempPassword}
                             onChange={e => setTempPassword(e.target.value)}
@@ -2503,11 +2507,14 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                       <div>
                         {selectedApiProvider === 'invupos'
                           ? <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">Ruta de consulta</label>
-                          : <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">ID TPV</label>}
+                          : selectedApiProvider === 'tmpos'
+                            ? <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">Almacén</label>
+                            : <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">ID TPV</label>}
                         {selectedApiProvider === 'cookieontop' && <p className="text-xs text-slate-500 mb-2">Opcional. Déjalo vacío solo si las ventas del token corresponden a este local.</p>}
                         <input
                           type="text"
                           className="w-full px-4 py-2.5 rounded-xl border border-slate-200 outline-none"
+                          readOnly={selectedApiProvider === 'tmpos'}
                           placeholder={selectedApiProvider === 'cookieontop' ? 'Vacío: todas las ventas autorizadas por el token' : selectedApiProvider === 'invupos' ? 'citas/viewAll' : selectedApiProvider === 'bundaberg' ? '8906' : 'AFB'}
                           value={editingConfig.ruta_remota}
                           onChange={e => setEditingConfig({ ...editingConfig, ruta_remota: e.target.value })}
@@ -2524,7 +2531,7 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                               ? 'Filtra por fecha de venta al importar. Si quedan filas fuera del periodo, el archivo se conserva sin renombrar ni eliminar.'
                               : isInvuposApi
                               ? 'InvuPOS consulta el histórico por fecha de cierre. Los rangos de varios meses se consultan mes por mes.'
-                              : `Define qué fechas pedirá ${selectedApiProvider === 'ventas_plazas' ? 'Ventas Plazas' : selectedApiProvider === 'cookieontop' ? 'CookieOnTop' : selectedApiProvider === 'bundaberg' ? 'Bundaberg' : 'Studio G'} al procesar esta conexión.`}
+                              : `Define qué fechas pedirá ${selectedApiProvider === 'ventas_plazas' ? 'Ventas Plazas' : selectedApiProvider === 'tmpos' ? 'TMPos' : selectedApiProvider === 'cookieontop' ? 'CookieOnTop' : selectedApiProvider === 'bundaberg' ? 'Bundaberg' : 'Studio G'} al procesar esta conexión.`}
                           </p>
                         </div>
                         <div className="grid grid-cols-2 gap-2">

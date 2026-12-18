@@ -143,6 +143,7 @@ const withWebserviceDefaults = (config: ImportConfig): ImportConfig => {
   };
 };
 
+const egoDowntownEndpoint = 'https://egord.ddns.net:44340/api/Ventas/ConsultarVentas';
 const ventasPlazasEndpoint = 'https://egord.ddns.net/api/Ventas/ConsultarVentas';
 
 const getApiProvider = (config: Partial<ImportConfig>) => {
@@ -2345,6 +2346,10 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                             onChange={e => {
                               const provider = e.target.value;
                               setTempPassword('');
+                              const store = availableStores.find(s => s.id === editingConfig.id);
+                              const egoDowntown = provider === 'ventas_plazas'
+                                && currentMall?.nombre === 'DownTown Mall'
+                                && store?.nombre === 'EGO' && String(store.codigo_interno) === '44';
                               const constants = { ...editingConfig.constants, provider };
                               setEditingConfig({
                                 ...editingConfig,
@@ -2353,14 +2358,19 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                                   ? invuposEndpoint
                                   : provider === 'bundaberg'
                                     ? bundabergEndpoint
-                                    : ([bundabergEndpoint, invuposEndpoint, beautyKoreanEndpoint, tmposEndpoint, cookieontopEndpoint, ventasPlazasEndpoint].includes(editingConfig.host) ? 'https://alcagora.ddns.net' : editingConfig.host),
+                                    : ([bundabergEndpoint, invuposEndpoint, beautyKoreanEndpoint, tmposEndpoint, cookieontopEndpoint, ventasPlazasEndpoint, egoDowntownEndpoint].includes(editingConfig.host) ? 'https://alcagora.ddns.net' : editingConfig.host),
                                 usuario: provider !== 'studio_g' ? '' : editingConfig.usuario,
                                 password: '',
                                 ruta_remota: provider === 'beauty_korean' ? 'K-106' : provider === 'tmpos' ? '3' : provider === 'cookieontop' ? '' : provider === 'invupos'
                                   ? 'citas/viewAll'
                                   : provider === 'bundaberg' && (!editingConfig.ruta_remota || editingConfig.ruta_remota === '.')
                                     ? '8906'
-                                    : editingConfig.ruta_remota
+                                    : editingConfig.ruta_remota,
+                                puerto: egoDowntown ? 44340 : editingConfig.host === egoDowntownEndpoint ? 443 : editingConfig.puerto,
+                                ...(egoDowntown ? {
+                                  host: egoDowntownEndpoint,
+                                  ruta_remota: 'M021917',
+                                } : {})
                               });
                             }}
                           >

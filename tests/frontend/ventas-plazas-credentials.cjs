@@ -40,12 +40,14 @@ async function testConnection(overrides = {}, password = 'jwt-test', stored = fa
   const requests = [];
   const handler = new Function('editingConfig', 'selectedApiProvider', 'tempPassword', 'hasStoredCredential',
     'testingConnection', 'setTestingConnection', 'ApiService', 'authToken', 'alert', 'console',
+    'getImportRangeError', 'previewVersion', 'setInvuposPreview', 'isInvuposApi',
     handlerCode + '; return handleTestConnection;')(
       { protocolo: 'API', host: 'https://egord.ddns.net/api/Ventas/ConsultarVentas',
         ruta_remota: 'M021944', usuario: 'equipment-test', constants: {}, ...overrides },
       'ventas_plazas', password, stored, false, () => {},
       { testConnection: async (...args) => { requests.push(args); return { message: 'ok' }; } },
-      'session-test', message => alerts.push(message), { log() {}, error() {} }
+      'session-test', message => alerts.push(message), { log() {}, error() {} },
+      () => null, { current: 0 }, () => {}, false
     );
   await handler();
   return { alerts, requests };
@@ -73,3 +75,22 @@ async function testConnection(overrides = {}, password = 'jwt-test', stored = fa
   assert.equal(tokenOnly.requests[0][0].usuario, '');
   console.log('Connection validation and provider: 6 scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+const providerStart = source.indexOf('const provider = e.target.value;', source.indexOf('>Proveedor API</label>'));
+const providerEnd = source.indexOf('\n                            }}', providerStart);
+assert.ok(providerStart > 0 && providerEnd > providerStart);
+const endpoints = source.slice(source.indexOf('const egoDowntownEndpoint'), source.indexOf('const getApiProvider'));
+const selectPlazas = new Function('currentMall', 'availableStores', 'editingConfig', 'setEditingConfig',
+  endpoints + "const e = { target: {value:'ventas_plazas'} }, setTempPassword = () => {};" +
+  source.slice(providerStart, providerEnd));
+for (const [mall, code, tpv] of [
+  ['DownTown Mall', '44', 'M021917'], ['Megacentro Mall', '44', '.'], ['DownTown Mall', '45', '.']
+]) {
+  let result;
+  selectPlazas({ nombre: mall }, [{ id: 'store', nombre: 'EGO', codigo_interno: code }],
+    { id: 'store', ruta_remota: '.', constants: { _studio_g_date_mode: 'yesterday' } }, value => { result = value; });
+  assert.equal(result.ruta_remota, tpv);
+  assert.equal(result.host, 'https://egord.ddns.net' + (tpv === '.' ? '' : ':44340') + '/api/Ventas/ConsultarVentas');
+  assert.equal(result.constants._studio_g_date_mode, 'yesterday');
+  assert.equal(result.constants.provider, 'ventas_plazas');
+}

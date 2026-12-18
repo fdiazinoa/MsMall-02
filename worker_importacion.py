@@ -1753,6 +1753,11 @@ def fetch_ventas_plazas_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, An
         raise RuntimeError("Respuesta Ventas Plazas invalida: se esperaba una lista de ventas")
     rows = []
     for sale in sales:
+        # DownTown reports the operation number instead of ID_TRANSACCION.
+        if not _studio_g_value(sale, "IDTransaccion", "ID_TRANSACCION"):
+            operation = _studio_g_value(sale, "Id_NumeroOperacion")
+            if operation not in (None, ""):
+                sale = {**sale, "IDTransaccion": operation}
         mapped = _map_studio_g_sale(config, sale, id_tpv)
         if not mapped:
             raise RuntimeError("Venta Plazas sin fecha o identificador valido")

@@ -25,6 +25,9 @@ TRACE_LEGEND = {
 }
 
 
+DISPLAY_CODES = ("ASD", "SC", "SD", "EC", "FE", "FD")
+
+
 def store_columns(diagnose):
     if not diagnose:
         return "id, nombre"
@@ -229,10 +232,13 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
         diagnostics = row["diagnostics"] = {}
         for day, label in days.items():
             key = local, day
-            if key in alerts and key not in present:
-                diagnostics[label] = {"code": "DIF", "note": alerts[key]}
-            elif key not in present:
+            if key not in present:
                 detail = (events or {}).get(key)
+                if key in alerts:
+                    if detail and detail.get("code") in DISPLAY_CODES:
+                        detail = dict(detail, warning="DIF", difference=alerts[key])
+                    else:
+                        detail = {"code": "DIF", "note": alerts[key]}
                 if trace and events is not None and not detail:
                     detail = sales_trace.deadline_status(calendars.get(local, {}).get(day), now)
                 diagnostics[label] = detail or {"code": "SH"}
@@ -246,3 +252,29 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
     for key, note in zero_notes(db, mall, {k: present[k] for k in zeros}, metric).items():
         zeros[key]["note"] = note
     return cube
+
+
+def display_cube(cube):
+    """Project the internal daily diagnostics onto the shared web and Excel view."""
+    if "legend" not in cube:
+        return cube
+    legend = {code: cube["legend"][code] for code in DISPLAY_CODES if code in cube["legend"]}
+    rows = []
+    for original in cube["data"]:
+        row = original.copy()
+        rows.append(row)
+        if "diagnostics" not in row:
+            continue
+        visible = row["diagnostics"] = {}
+        for label, detail in original["diagnostics"].items():
+            code = detail.get("code")
+            if code in legend:
+                visible[label] = {field: detail[field] for field in ("code", "channel", "at") if field in detail}
+            elif code:
+                # Missing dates use a zero placeholder in the pivot. Real zeros have no code.
+                row[label] = None
+            elif detail.get("note"):
+                visible[label] = {"note": detail["note"]}
+    result = dict(cube, data=rows, legend=legend)
+    result.pop("reconciliation", None)
+    return result

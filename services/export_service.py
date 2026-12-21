@@ -683,6 +683,7 @@ class ExportService:
                     self.supabase, self.local_custom_fields_service, mall_id, stores, local_ids,
                     sales, snapshot, custom_dimension_key, metrica, fecha_inicio, fecha_fin,
                 )
+                cube = cube_diagnostics.display_cube(cube)
             else:
                 df = pd.DataFrame(sales)
                 df['local_id'] = df['local_id'].astype(str)
@@ -697,8 +698,6 @@ class ExportService:
                     custom_dimension_key=custom_dimension_key,
                 )
 
-            if cube.get("reconciliation"):
-                ws["A3"] = cube["reconciliation"]
             columns = list(cube.get('columns') or [])
             rows = list(cube.get('data') or [])
             grand_totals = dict(cube.get('grand_totals') or {})
@@ -744,19 +743,14 @@ class ExportService:
                         code = detail.get("code")
                         if code:
                             cell.value = code
-                        indicator = code or detail.get("warning")
-                        if indicator == "DIF":
-                            cell.fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
-                        message = cube["legend"].get(indicator)
                         cell.comment = Comment(" · ".join(filter(None, [
-                            indicator, message, detail.get("note"), detail.get("difference"),
+                            code, cube["legend"].get(code), detail.get("note"),
                             detail.get("channel"), detail.get("at"),
-                            f"Vence {detail['deadline']}" if detail.get("deadline") else None
                         ])), "MsMall")
                     if col_idx == 1:
                         cell.font = Font(bold=True)
                     else:
-                        if value in (None, ""):
+                        if not diagnose and value in (None, ""):
                             cell.value = 0
                         cell.number_format = number_format
                         cell.alignment = Alignment(horizontal='right')

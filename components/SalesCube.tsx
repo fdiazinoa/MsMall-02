@@ -1,5 +1,6 @@
 import { CubeClientPicker } from './CubeClientPicker';
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthProvider';
 import { ApiService, LocalCustomFieldDefinition } from '../api';
 import {
@@ -10,10 +11,48 @@ import { DateRange } from '../types';
 import { useFormatCurrency } from '../hooks/useFormatCurrency';
 
 const diagnosticStyle = (code: string) => {
-    if (code === 'SH') return 'bg-slate-100 text-slate-600';
-    if (code === 'DIF' || code === 'EC' || code === 'SC' || code === 'SA') return 'bg-red-50 text-red-700';
+    if (code === 'EC' || code === 'SC') return 'bg-red-50 text-red-700';
     return 'bg-amber-50 text-amber-800';
 };
+
+function DiagnosticValue({ value, explanation, code }: { value: string; explanation: string; code?: string }) {
+    const [position, setPosition] = useState<React.CSSProperties | null>(null);
+    const show = (event: React.SyntheticEvent<HTMLSpanElement>) => {
+        const rect = event.currentTarget.getBoundingClientRect();
+        const width = Math.min(300, window.innerWidth - 24);
+        setPosition({
+            width,
+            left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+            ...(rect.top > 140 ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
+        });
+    };
+    useEffect(() => {
+        if (!position) return;
+        const hide = () => setPosition(null);
+        window.addEventListener('scroll', hide, true);
+        window.addEventListener('resize', hide);
+        return () => {
+            window.removeEventListener('scroll', hide, true);
+            window.removeEventListener('resize', hide);
+        };
+    }, [position]);
+
+    return (
+        <span tabIndex={0} aria-label={explanation}
+            onMouseEnter={show} onFocus={show} onBlur={() => setPosition(null)}
+            onMouseLeave={() => setPosition(null)}
+            onKeyDown={event => { if (event.key === 'Escape') setPosition(null); }}
+            className={`cursor-help rounded px-2 py-1 font-semibold ${code ? diagnosticStyle(code) : 'text-slate-700'}`}>
+            {value}
+            {position && createPortal(
+                <span role="tooltip" style={position}
+                    className="pointer-events-none fixed z-50 rounded-lg bg-slate-900 p-3 text-xs text-white shadow-lg">
+                    {explanation}
+                </span>, document.body
+            )}
+        </span>
+    );
+}
 
 const DEFAULT_RAILWAY_BASE_URL = 'https://msmall-02-production.up.railway.app';
 
@@ -421,8 +460,6 @@ export const SalesCube: React.FC = () => {
                             {Object.entries(cubeData.legend as Record<string, string>).map(([code, label]) => (
                                 <span key={code}><b className={`rounded px-1.5 py-0.5 ${diagnosticStyle(code)}`}>{code}</b> {label}</span>
                             ))}
-                            {cubeData.reconciliation && <span>{cubeData.reconciliation}</span>}
-                            <span>ⓘ Consulta el detalle del saldo cero</span>
                         </div>
                     )}
                     <div className="flex-1 overflow-auto relative">
@@ -446,10 +483,9 @@ export const SalesCube: React.FC = () => {
                                             const val = row[col];
                                             const detail = row.diagnostics?.[col];
                                             const code = detail?.code;
-                                            const indicator = code || detail?.warning;
                                             const explanation = detail && [
-                                                col, indicator, indicator && cubeData.legend[indicator], detail.note, detail.difference,
-                                                detail.channel, detail.deadline && `Vence ${new Date(detail.deadline).toLocaleString()}`, detail.at && new Date(detail.at).toLocaleString()
+                                                code, code && cubeData.legend[code], detail.note,
+                                                col, detail.channel, detail.at && new Date(detail.at).toLocaleString()
                                             ].filter(Boolean).join(' · ');
                                             const isZero = !cubeData.legend && !val;
                                             const isTotal = col === 'TOTAL_FILA';
@@ -463,11 +499,8 @@ export const SalesCube: React.FC = () => {
                                                         ${isTotal ? 'bg-slate-50 font-bold text-indigo-700' : ''}
                                                     `}
                                                 >
-                                                    {isSticky ? val : detail ? (
-                                                        <span title={explanation} aria-label={explanation} tabIndex={0}
-                                                            className={`cursor-help rounded px-2 py-1 font-semibold ${indicator ? diagnosticStyle(indicator) : 'text-slate-700'}`}>
-                                                            {code || `${formatValue(val)} ${detail.warning || 'ⓘ'}`}
-                                                        </span>
+                                                    {isSticky ? val : val == null && cubeData.legend ? null : detail ? (
+                                                        <DiagnosticValue value={code || formatValue(val)} code={code} explanation={explanation} />
                                                     ) : (
                                                         <span className={isZero ? 'text-slate-300 font-light' : row.row_type === 'group' ? 'text-slate-800 font-bold' : 'text-slate-600 font-medium'}>
                                                             {isZero ? '-' : formatValue(val)}

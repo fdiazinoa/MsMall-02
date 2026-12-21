@@ -2376,6 +2376,11 @@ def process_file_content(
                 factura_limpia = str(new_r['factura_no']).strip().strip("'\"")
                 new_r['factura_no'] = factura_limpia if factura_limpia else None
             
+            # Portal time is optional. Omission lets PostgreSQL apply the insert
+            # default and leaves an existing invoice's time untouched on update.
+            if config.get("_portal_local_id") and not new_r.get("hora"):
+                new_r.pop("hora", None)
+
             # Normalizar campos de hora (hora, hora_transaccion)
             for time_col in ['hora', 'hora_transaccion']:
                 if time_col in new_r and new_r[time_col]:
@@ -2513,6 +2518,26 @@ def process_file_content(
             if inserts:
                 supabase.table("ventas").insert(inserts).execute()
 
+        def _upsert_chunk(chunk: List[Dict[str, Any]]) -> None:
+            try:
+                # Preferred path: true DB-level upsert on (local_id, fecha, factura_no).
+                res = supabase.table("ventas").upsert(
+                    chunk,
+                    on_conflict="local_id,fecha,factura_no"
+                ).execute()
+                logger.info(f"Respuesta upsert ventas: {res}")
+            except Exception as e:
+                msg = str(e).lower()
+                if "no unique" in msg or "on conflict" in msg:
+                    logger.warning(
+                        "No existe constraint única para upsert en ventas(local_id,fecha,factura_no). "
+                        "Aplicando fallback de update/insert por aplicación."
+                    )
+                    _upsert_chunk_without_unique_constraint(chunk)
+                else:
+                    logger.error(f"Error insertando/upsert chunk: {e}")
+                    raise
+
         if dry_run:
             return len(records_to_insert), errors
 
@@ -2529,34 +2554,34 @@ def process_file_content(
                     no_key_records.append(row)
             records_to_insert = list(deduped_records.values()) + no_key_records
 
-            # Batch upsert in chunks of 100
-            for i in range(0, len(records_to_insert), 100):
-                chunk = records_to_insert[i:i+100]
-
-                if i == 0:
+            # PostgREST uses one column list per request. Split only after
+            # deduplication so the last occurrence of each invoice still wins.
+            batches = [records_to_insert]
+            if config.get("_portal_local_id"):
+                batches = [[r for r in records_to_insert if ("hora" in r) == has_time]
+                           for has_time in (True, False)]
+            chunks = (batch[i:i+100] for batch in batches for i in range(0, len(batch), 100))
+            processed = 0
+            for chunk in chunks:
+                if processed == 0:
                     fechas_muestra = [r.get('fecha') for r in chunk[:3]]
                     logger.info(f"Insertando/actualizando ventas con fechas: {fechas_muestra}")
                     logger.info(f"Muestra registro completo: {chunk[0]}")
 
                 try:
-                    # Preferred path: true DB-level upsert on (local_id, fecha, factura_no).
-                    res = supabase.table("ventas").upsert(
-                        chunk,
-                        on_conflict="local_id,fecha,factura_no"
-                    ).execute()
-                    logger.info(f"Respuesta upsert ventas: {res}")
-                except Exception as e:
-                    msg = str(e).lower()
-                    if "no unique" in msg or "on conflict" in msg:
-                        logger.warning(
-                            "No existe constraint única para upsert en ventas(local_id,fecha,factura_no). "
-                            "Aplicando fallback de update/insert por aplicación."
-                        )
-                        _upsert_chunk_without_unique_constraint(chunk)
-                    else:
-                        logger.error(f"Error insertando/upsert chunk: {e}")
-                        raise e
-                
+                    _upsert_chunk(chunk)
+                except Exception as exc:
+                    if not config.get("_portal_local_id"):
+                        raise
+                    if trace is not None:
+                        days = sorted({row["fecha"] for row in chunk})
+                        trace.update(insertion_error_dates=days, date_min=days[0], date_max=days[-1])
+                    # Earlier requests were committed independently by PostgREST.
+                    if processed:
+                        _invalidate_dashboard_cache(mall_id)
+                    return processed, errors + [{"linea": 0, "error": str(exc)}]
+                processed += len(chunk)
+
         inserted_count = len(records_to_insert)
         if inserted_count > 0:
             invalidated = _invalidate_dashboard_cache(mall_id)

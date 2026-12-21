@@ -112,6 +112,7 @@ from services.sql_backup_schedule_service import SQLBackupScheduleService, SQLBa
 from services.windows_backup_package_service import WindowsBackupPackageRequest, build_windows_package
 from services.import_backup_schedule_service import ImportBackupScheduleService, BackupSchedule
 from services.import_backup_quota_service import ImportBackupQuotaService, BackupPolicy, BackupQuotaError
+from services import cube_diagnostics
 from services.sales_cube_query_service import fetch_sales_cube_daily_aggregates
 from services.missing_days_email_service import (
     DEFAULT_CONSOLIDATED_BODY_TEMPLATE,
@@ -5328,7 +5329,8 @@ async def get_sales_cube(request: CubeRequest, mall_id: str = Depends(get_curren
             return row
 
         # 1. Fetch Locales (Store Map) - Filtered by Mall
-        stores_res = supabase.table("locales").select("id, nombre").eq("mall_id", mall_id).execute()
+        diagnose = cube_diagnostics.enabled(request.agrupacion)
+        stores_res = supabase.table("locales").select("id, nombre, activo" if diagnose else "id, nombre").eq("mall_id", mall_id).execute()
         stores = stores_res.data or []
         store_map = {str(s['id']): s['nombre'] for s in stores}
         allowed_local_ids = list(store_map.keys())
@@ -5382,6 +5384,12 @@ async def get_sales_cube(request: CubeRequest, mall_id: str = Depends(get_curren
             )
         sales_data = [_normalize_cube_totals_row(dict(row)) for row in sales_rows]
         
+        if diagnose:
+            return cube_diagnostics.daily_cube(
+                supabase, custom_fields_service, mall_id, stores, allowed_local_ids,
+                sales_data, snapshot, request.custom_dimension_key, request.metrica,
+                request.fecha_inicio, request.fecha_fin,
+            )
         if not sales_data:
             # Return empty structure if no sales found
             return {"columns": ["local_nombre", "TOTAL_FILA"], "data": [], "grand_totals": {}}

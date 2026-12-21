@@ -726,7 +726,7 @@ class LocalCustomFieldsService:
         grouping = (grouping or "DIA").upper()
 
         if grouping == "DIA":
-            df["periodo"] = df["fecha"].dt.strftime("%d/%m")
+            df["periodo"] = df["fecha"].dt.strftime(df.attrs.get("day_format", "%d/%m"))
         elif grouping == "SEMANA":
             df["periodo"] = "W" + df["fecha"].dt.isocalendar().week.astype(str)
         elif grouping == "MES":
@@ -813,7 +813,7 @@ class LocalCustomFieldsService:
             start_ts = pd.to_datetime(start_date) if start_date else df["fecha"].min().normalize()
             end_ts = pd.to_datetime(end_date) if end_date else df["fecha"].max().normalize()
             if grouping == "DIA":
-                return pd.date_range(start=start_ts, end=end_ts, freq="D").strftime("%d/%m").tolist()
+                return pd.date_range(start=start_ts, end=end_ts, freq="D").strftime(df.attrs.get("day_format", "%d/%m")).tolist()
             if grouping == "SEMANA":
                 values: List[str] = []
                 seen = set()

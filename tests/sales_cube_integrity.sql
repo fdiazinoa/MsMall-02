@@ -11,6 +11,7 @@ create table public.exporter_sales_ingest(mall_id uuid, local_id uuid, fecha_ven
     granularity text, resumen_id text, updated_at timestamptz, total_bruto numeric,
     total_impuesto numeric, total_neto numeric);
 \ir ../supabase/migrations/20261221152000_sales_cube_integrity.sql
+\ir ../supabase/migrations/20261221153258_sales_cube_integrity_plan.sql
 
 insert into exporter_sales_ingest
 select md5('mall')::uuid,md5('shop')::uuid,'2026-01-01',n::text,n::text,'batch',n,2,

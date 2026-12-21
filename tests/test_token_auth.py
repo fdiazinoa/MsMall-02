@@ -231,7 +231,8 @@ def test_service_account_token_cannot_be_regenerated_manually():
     assert store.get_token_by_id(issued["token_id"])["status"] == "active"
 
 
-def test_exporter_sync_ingest_writes_structured_load_log():
+def test_exporter_sync_ingest_writes_structured_load_log(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
     fake_supabase = _FakeSupabase()
     client, svc, store = build_test_client(fake_supabase)
     store.local_codes[("mall-1", "local-1")] = "LOC-001"
@@ -268,6 +269,8 @@ def test_exporter_sync_ingest_writes_structured_load_log():
             }],
             "meta": {
                 "batch_id": "batch-web-001",
+                "requested_start_date": "2026-03-08", "requested_end_date": "2026-03-09",
+                "chunk_index": 1, "chunk_total": 1, "row_count": 1, "batch_row_count": 1,
                 "filename": "mall-demo-sync.json",
             },
         },
@@ -279,6 +282,9 @@ def test_exporter_sync_ingest_writes_structured_load_log():
     assert logs[0]["canal"] == "WebService"
     assert logs[0]["local_nombre"] == "Zara"
     assert logs[0]["batch_id"] == "batch-web-001"
+    assert logs[0]["metadata"]["received_dates"] == ["2026-03-09"]
+    assert logs[0]["metadata"]["requested_start_date"] == "2026-03-08"
+    assert logs[0]["metadata"]["response_complete"]
     assert logs[0]["records_processed"] == 1
     assert logs[0]["error_count"] == 0
     assert logs[0]["metadata"]["source"] == "exporter_sync_ingest"

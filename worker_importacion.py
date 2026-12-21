@@ -30,6 +30,7 @@ from services.big_data_analytics_service import BigDataAnalyticsService
 from services.big_data_sprint2_service import BigDataSprint2Service
 from services.connection_monitor_service import ConnectionMonitorService
 from services.date_parsing_service import normalize_sale_date
+from services import sales_trace
 from services.load_log_service import build_load_log_payload, insert_load_log_row
 from services.missing_days_email_service import run_missing_days_email_scheduler
 from services.copilot_scheduled_tasks_service import run_copilot_scheduled_tasks
@@ -151,7 +152,7 @@ def insert_load_log(
             canal=canal,
             records_processed=records_processed,
             error_count=error_count,
-            metadata=metadata,
+            metadata={**sales_trace.current(), **(metadata or {})},
         )
         insert_load_log_row(supabase, log_data, logger=logger)
         logger.info(f"Log registrado: {mensaje}")
@@ -900,6 +901,8 @@ def process_file_logic(config, filename, content):
     logger.info(f"Procesando contenido de {filename} para {config['nombre']}")
     detalles = []
     registros_exito = 0
+    trace_enabled = sales_trace.enabled()
+    observed_dates = set()
     stats: Dict[str, Any] = {
         "moving_window_mode": False,
         "duplicate_skipped": 0,
@@ -1036,6 +1039,8 @@ def process_file_logic(config, filename, content):
                      detalles.append({"linea": line_no, "error": f"Formato de fecha inválido: {fecha_venta_raw}"})
                      continue
 
+                if fecha_venta and trace_enabled:
+                    observed_dates.add(fecha_venta)
                 if period and fecha_venta and not period[0] <= fecha_venta <= period[1]:
                     stats["outside_period"] = stats.get("outside_period", 0) + 1
                     continue
@@ -1121,6 +1126,10 @@ def process_file_logic(config, filename, content):
                 detalles.append({"linea": line_no, "error": str(e)})
                 logger.error(f"Error en línea {line_no}: {e}")
 
+        if trace_enabled:
+            stats["received_dates"] = sorted(observed_dates)
+            stats["records_received"] = len(raw_records)
+            sales_trace.capture(received_dates=stats["received_dates"])
         stats["rows_valid"] = len(valid_rows)
         stats["rows_rejected"] = len(detalles)
         stats["processing_error_count"] = len(detalles)
@@ -1511,6 +1520,7 @@ def fetch_generic_webservice_records(
     query_window = _generic_webservice_query_window(normalized, constants)
     if query_window:
         start_date_param, end_date_param, start_date, end_date = query_window
+        sales_trace.requested(start_date, end_date)
         request_url = _append_query_param(request_url, start_date_param, start_date)
         request_url = _append_query_param(request_url, end_date_param, end_date)
 
@@ -1561,6 +1571,8 @@ def fetch_generic_webservice_records(
             break
         page += 1
 
+    sales_trace.capture(response_complete=start_page == 1 and (not paginate or fetched_pages < max_pages),
+                        records_received=len(records), received_dates=[])
     return records, fetched_pages, last_url
 
 
@@ -1738,6 +1750,7 @@ def fetch_ventas_plazas_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, An
     if not id_tpv or id_tpv == "." or not token:
         raise ValueError("Ventas Plazas requiere ID TPV y token JWT")
     start, end = _bundaberg_date_range(config)
+    sales_trace.requested(start, end)
     query = urllib.parse.urlencode({"idTpv": id_tpv, "fechaDesde": start.replace("-", ""), "fechaHasta": end.replace("-", "")})
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     if equipment:
@@ -2101,6 +2114,8 @@ def fetch_invupos_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], s
     if not route or route == ".":
         route = "citas/viewAll"
     historical = start is not None and end is not None and route.lower() in {"citas/viewall", "citas/ordenesalladv"}
+    if historical:
+        sales_trace.requested(start, end)
     routes = _invupos_historical_routes(start, end) if historical else (
         "citas/viewAll" if route.lower() == "citas/ordenesalladv" else route,
     )
@@ -2470,6 +2485,7 @@ def fetch_bundaberg_sales(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
         raise ValueError("API key requerida para Bundaberg")
 
     fecha_inicio, fecha_fin = _bundaberg_date_range(config)
+    sales_trace.requested(fecha_inicio, fecha_fin)
     timeout = max(
         5,
         _webservice_int_value(
@@ -2562,6 +2578,7 @@ def fetch_studio_g_sales_detailed(
         raise ValueError("idTpv requerido en Ruta Remota para Studio G")
 
     fecha_inicio, fecha_fin = _studio_g_date_range(config)
+    sales_trace.requested(fecha_inicio, fecha_fin)
     token = _studio_g_authorize(config, constants)
     timeout = max(
         5,
@@ -2761,12 +2778,14 @@ def _insert_bundaberg_sales(config: Dict[str, Any], rows: List[Dict[str, Any]]) 
     return len(new_rows), updated
 
 
+@sales_trace.traced_import
 def process_studio_g_api(config: Dict[str, Any], *, write_load_log: bool = True) -> Dict[str, Any]:
     config = _normalize_worker_import_config(config)
     local_name = config.get("nombre") or "Studio G"
     batch_id = str(uuid.uuid4())
     try:
         rows, source_name, failed_dates = fetch_studio_g_sales_detailed(config)
+        sales_trace.received(rows, not failed_dates)
         inserted, skipped = _insert_studio_g_sales(config, rows)
         message = f"API Studio G: {inserted} ventas importadas"
         if skipped:
@@ -2833,6 +2852,7 @@ def process_studio_g_api(config: Dict[str, Any], *, write_load_log: bool = True)
             "details": details,
         }
     except Exception as exc:
+        sales_trace.failure(exc)
         message = f"Fallo API Studio G: {sanitize_error_text(exc)}"
         error_type = (
             "studio_g_sales_unavailable"
@@ -2871,12 +2891,14 @@ def process_studio_g_api(config: Dict[str, Any], *, write_load_log: bool = True)
         }
 
 
+@sales_trace.traced_import
 def process_ventas_plazas_api(config: Dict[str, Any], *, write_load_log: bool = True) -> Dict[str, Any]:
     config = _normalize_worker_import_config(config)
     local_name = config.get("nombre") or "Ventas Plazas"
     batch_id = str(uuid.uuid4())
     try:
         rows, source_name = fetch_ventas_plazas_sales(config)
+        sales_trace.received(rows, True)
         failed_dates = []
         inserted, skipped = _insert_studio_g_sales(config, rows)
         message = f"API Ventas Plazas: {inserted} ventas importadas"
@@ -2944,6 +2966,7 @@ def process_ventas_plazas_api(config: Dict[str, Any], *, write_load_log: bool = 
             "details": details,
         }
     except Exception as exc:
+        sales_trace.failure(exc)
         message = f"Fallo API Ventas Plazas: {sanitize_error_text(exc)}"
         error_type = (
             "studio_g_sales_unavailable"
@@ -2990,6 +3013,7 @@ def _fetch_invoice_sales(config: Dict[str, Any], label, fetch_records) -> Tuple[
     normalized["constants_config"] = constants
     try:
         start, end = _bundaberg_date_range(normalized)
+        sales_trace.requested(start, end)
     except ValueError as exc:
         raise ValueError(str(exc).replace("Bundaberg", label)) from None
     return fetch_records(normalized, start, end)
@@ -3008,9 +3032,10 @@ def fetch_cookieontop_sales(config):
 
 
 def process_cookieontop_api(config: Dict[str, Any], *, write_load_log: bool = True) -> Dict[str, Any]:
-    return _process_invoice_api(config, "cookieontop", "CookieOnTop", fetch_cookieontop_sales, write_load_log)
+    return _process_invoice_api(config, "cookieontop", "CookieOnTop", fetch_cookieontop_sales, write_load_log=write_load_log)
 
 
+@sales_trace.traced_import
 def _process_invoice_api(config, provider, label, fetch_sales, write_load_log):
     worker_source = f"worker_{provider}_api"
     config = _normalize_worker_import_config(config)
@@ -3019,6 +3044,7 @@ def _process_invoice_api(config, provider, label, fetch_sales, write_load_log):
     source = f"{label} API"
     try:
         rows, source = fetch_sales(config)
+        sales_trace.received(rows, True)
         if rows and not supabase:
             raise ValueError("Supabase no configurado")
         # Atomic duplicate protection also covers concurrent/repeated imports.
@@ -3034,6 +3060,7 @@ def _process_invoice_api(config, provider, label, fetch_sales, write_load_log):
             message = f"API {label}: 0 ventas encontradas para el rango"
         details = []
     except Exception as exc:
+        sales_trace.failure(exc)
         status = "partial" if inserted else "error"
         # Never include provider response bodies/credentials in logs.
         message = f"Fallo API {label}: {sanitize_error_text(exc)}"
@@ -3061,12 +3088,14 @@ def _process_invoice_api(config, provider, label, fetch_sales, write_load_log):
     return result
 
 
+@sales_trace.traced_import
 def process_bundaberg_api(config: Dict[str, Any], *, write_load_log: bool = True) -> Dict[str, Any]:
     config = _normalize_worker_import_config(config)
     local_name = config.get("nombre") or "Bundaberg"
     batch_id = str(uuid.uuid4())
     try:
         rows, source_name = fetch_bundaberg_sales(config)
+        sales_trace.received(rows, True)
         inserted, updated = _insert_bundaberg_sales(config, rows)
         processed = inserted + updated
         message = f"API Bundaberg: {inserted} nuevas, {updated} actualizadas"
@@ -3116,6 +3145,7 @@ def process_bundaberg_api(config: Dict[str, Any], *, write_load_log: bool = True
             "details": [],
         }
     except Exception as exc:
+        sales_trace.failure(exc)
         clean_error = sanitize_error_text(exc)
         message = f"Fallo API Bundaberg: {clean_error}"
         details = [{"linea": 0, "tipo": "bundaberg_api_error", "error": message}]
@@ -3153,12 +3183,15 @@ def process_bundaberg_api(config: Dict[str, Any], *, write_load_log: bool = True
         }
 
 
+@sales_trace.traced_import
 def process_invupos_api(config: Dict[str, Any], *, write_load_log: bool = True) -> Dict[str, Any]:
     config = _normalize_worker_import_config(config)
     local_name = config.get("nombre") or "InvuPOS"
     batch_id = str(uuid.uuid4())
     try:
         rows, source_name, rejected = fetch_invupos_sales(config)
+        sales_trace.received(rows, not rejected)
+        sales_trace.capture(records_rejected=rejected)
         inserted, skipped = _insert_studio_g_sales(config, rows)
         details = []
         if rejected:
@@ -3221,6 +3254,7 @@ def process_invupos_api(config: Dict[str, Any], *, write_load_log: bool = True) 
             "details": details,
         }
     except Exception as exc:
+        sales_trace.failure(exc)
         clean_error = sanitize_error_text(exc)
         message = f"Fallo API InvuPOS: {clean_error}"
         details = [{"linea": 0, "tipo": "invupos_api_error", "error": message}]
@@ -3258,6 +3292,7 @@ def process_invupos_api(config: Dict[str, Any], *, write_load_log: bool = True) 
         }
 
 
+@sales_trace.traced_import
 def _process_generic_webservice_import(
     config: Dict[str, Any],
     *,
@@ -3302,6 +3337,7 @@ def _process_generic_webservice_import(
             "details": [{"linea": 0, "error": message}],
         }
     except Exception as exc:
+        sales_trace.failure(exc)
         clean_error = sanitize_error_text(exc)
         message = f"Fallo Webservice: {clean_error}"
         if write_load_log:
@@ -3393,6 +3429,7 @@ def _process_generic_webservice_import(
         process_file_logic(processing_config, source_name, json.dumps(records, ensure_ascii=False))
     )
     estado, mensaje, insert_confirmed = _resolve_worker_processing_outcome(count, errors, stats)
+    sales_trace.capture(rows_rejected=stats.get("rows_rejected"), processing_error_count=stats.get("processing_error_count"))
     metadata = {
         "source": "worker_webservice_import",
         "pages": fetched_pages,
@@ -3446,9 +3483,9 @@ def process_webservice_import(config: Dict[str, Any], *, write_load_log: bool = 
     if protocol == "API" and _is_invupos_config(normalized):
         return process_invupos_api(normalized, write_load_log=write_load_log)
     if protocol == "API" and is_beauty_korean_config(normalized):
-        return _process_invoice_api(normalized, "beauty_korean", "Beauty Korean", fetch_beauty_korean_sales, write_load_log)
+        return _process_invoice_api(normalized, "beauty_korean", "Beauty Korean", fetch_beauty_korean_sales, write_load_log=write_load_log)
     if protocol == "API" and is_tmpos_config(normalized):
-        return _process_invoice_api(normalized, "tmpos", "TMPos", fetch_tmpos_sales, write_load_log)
+        return _process_invoice_api(normalized, "tmpos", "TMPos", fetch_tmpos_sales, write_load_log=write_load_log)
     if protocol == "API" and is_cookieontop_config(normalized):
         return process_cookieontop_api(normalized, write_load_log=write_load_log)
     if protocol == "API" and _is_bundaberg_config(normalized):
@@ -3509,6 +3546,7 @@ def process_local_files(config):
 
     # Reject invalid saved periods before connecting or marking any source file.
     period = ftp_sale_period(config)
+    trace_period = sales_trace.period(period)
     host = config.get("sftp_host")
     port = config.get("sftp_port", 22)
     user = config.get("sftp_user")
@@ -3537,7 +3575,7 @@ def process_local_files(config):
                 canal=protocol,
                 records_processed=0,
                 error_count=1,
-                metadata={"source": "worker_auto_import", "connection_error": friendly_error},
+                metadata={**trace_period, "source": "worker_auto_import", "connection_error": friendly_error},
             )
             return
 
@@ -3590,7 +3628,7 @@ def process_local_files(config):
                     canal=protocol,
                     records_processed=0,
                     error_count=0,
-                    metadata={"source": "worker_auto_import", "pending_files": 0, "reason": "no_new_file"},
+                    metadata={**trace_period, "source": "worker_auto_import", "pending_files": 0, "reason": "no_new_file"},
                 )
                 return
 
@@ -3630,7 +3668,7 @@ def process_local_files(config):
                             canal=protocol,
                             records_processed=count,
                             error_count=int((stats or {}).get("processing_error_count") or 0),
-                            metadata={"source": "worker_auto_import", **(stats or {})},
+                            metadata={**trace_period, "source": "worker_auto_import", **(stats or {})},
                         )
                         if stats.get("outside_period"):
                             processed_count += int(count > 0)
@@ -3669,7 +3707,7 @@ def process_local_files(config):
                         canal=protocol,
                         records_processed=0,
                         error_count=max(1, int((stats or {}).get("processing_error_count") or len(errors))),
-                        metadata={"source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
+                        metadata={**trace_period, "source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
                     )
                     if not download_complete or stats.get("outside_period"):
                         # A transfer failure says nothing about file validity. Keep
@@ -3706,7 +3744,7 @@ def process_local_files(config):
                 canal=protocol,
                 records_processed=0,
                 error_count=1,
-                metadata={"source": "worker_auto_import", "connection_error": str(ce)},
+                metadata={**trace_period, "source": "worker_auto_import", "connection_error": str(ce)},
             )
             return
 
@@ -3755,7 +3793,7 @@ def process_local_files(config):
                     canal=protocol,
                     records_processed=0,
                     error_count=0,
-                    metadata={"source": "worker_auto_import", "pending_files": 0, "reason": "no_new_file"},
+                    metadata={**trace_period, "source": "worker_auto_import", "pending_files": 0, "reason": "no_new_file"},
                 )
                 return
 
@@ -3796,7 +3834,7 @@ def process_local_files(config):
                             canal=protocol,
                             records_processed=count,
                             error_count=int((stats or {}).get("processing_error_count") or 0),
-                            metadata={"source": "worker_auto_import", **(stats or {})},
+                            metadata={**trace_period, "source": "worker_auto_import", **(stats or {})},
                         )
                         if stats.get("outside_period"):
                             processed_count += int(count > 0)
@@ -3832,7 +3870,7 @@ def process_local_files(config):
                         canal=protocol,
                         records_processed=0,
                         error_count=max(1, int((stats or {}).get("processing_error_count") or len(errors))),
-                        metadata={"source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
+                        metadata={**trace_period, "source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
                     )
                     if not download_complete or stats.get("outside_period"):
                         # Retry incomplete downloads on the next scheduled run.

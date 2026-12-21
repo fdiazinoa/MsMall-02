@@ -2,6 +2,7 @@
 import logging
 import os
 from collections import defaultdict
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 FIELDS = ("registros", "bruto", "impuestos", "neto")
@@ -40,13 +41,27 @@ def comparison(source, target, before, after):
         return f"{source} → {target} · " + ", ".join(changes)
 
 
+def _daily_evidence(db, mall, ids, start, end):
+    """Read disjoint weeks. Discard the entire result if any request fails."""
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    locals_ = sorted(ids)
+    evidence = []
+    while first <= last:
+        through = min(first + timedelta(days=6), last)
+        rows = db.rpc("sales_cube_integrity", {
+            "p_mall": mall, "p_locals": locals_,
+            "p_start": first.isoformat(), "p_end": through.isoformat(),
+        }).execute().data
+        if not isinstance(rows, list):
+            raise ValueError("Missing financial evidence")
+        evidence.extend(rows)
+        first = through + timedelta(days=1)
+    return evidence
+
+
 def inspect_days(db, mall, ids, start, end, sales):
     try:
-        evidence = db.rpc("sales_cube_integrity", {
-            "p_mall": mall, "p_locals": sorted(ids), "p_start": start, "p_end": end,
-        }).execute().data
-        if not isinstance(evidence, list):
-            raise ValueError("Missing financial evidence")
+        evidence = _daily_evidence(db, mall, ids, start, end)
         indexed = {(r["local_id"], r["day"]): r for r in evidence}
         totals = cube_totals(sales)
         alerts = {}

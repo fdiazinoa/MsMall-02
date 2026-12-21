@@ -3522,6 +3522,40 @@ def _sort_ftp_pending_files(pending_files: list, config: Dict[str, Any]) -> None
     pending_files.sort(reverse=_remote_file_order(config) == "newest")
 
 
+def _prioritize_unseen_ftp_files(files, config):
+    """Reorder only. A retained filename may contain corrections on a later run."""
+    constants = config.get("constants_config") or config.get("constants") or {}
+    if not _parse_worker_bool(constants.get("_ftp_prioritize_unseen")):
+        return
+    if not supabase or not config.get("mall_id") or not config.get("id"):
+        return
+
+    try:
+        # Bound the lookup even when a new filename has no history. Only count
+        # completed imports with actual inserts or documented duplicates.
+        recent = (
+            supabase.table("logs_carga")
+            .select("archivo,records_processed,duplicates:metadata->>duplicate_skipped")
+            .eq("mall_id", config["mall_id"])
+            .eq("local_id", config["id"])
+            .eq("canal", "FTP")
+            .eq("estado", "exito")
+            .order("fecha_hora", desc=True)
+            .order("id", desc=True)
+            .limit(500)
+            .execute().data or []
+        )
+        rank = {}
+        for index, row in enumerate(recent):
+            if int(row.get("records_processed") or 0) > 0 or int(row.get("duplicates") or 0) > 0:
+                rank.setdefault(row["archivo"], len(recent) - index)
+        # Preserve the configured order among unseen names. Revisit the least
+        # recently processed files first with the remaining batch capacity.
+        files.sort(key=lambda name: rank.get(name, 0))
+    except Exception:
+        logger.warning("Historial FTP no disponible para %s. Se conserva el orden configurado.", config["id"])
+
+
 # Partially selected files stay in place. Resume the next bounded batch past
 # them so the same first 20 files cannot hide later sales on every worker run.
 _ftp_resume_names = {}
@@ -3777,9 +3811,10 @@ def process_local_files(config):
             # 2. SORTING. FTP does not expose reliable modification dates here,
             # so timestamped providers use the filename to prioritize snapshots.
             _sort_ftp_pending_files(pending_files, config)
-            
             total_pending = len(pending_files)
-            
+            if total_pending > MAX_FILES_PER_BATCH and not period and post_action == "NINGUNA":
+                _prioritize_unseen_ftp_files(pending_files, config)
+
             # 3. BATCHING
             batch_files = _ftp_batch(pending_files, config, period, MAX_FILES_PER_BATCH)
             

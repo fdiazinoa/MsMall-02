@@ -1092,3 +1092,62 @@ def test_filtered_batches_advance_past_retained_files(monkeypatch):
     assert worker._ftp_batch(files, config, period, 20) == files[:20]
     assert worker._ftp_batch(files, config, period, 20)[:2] == files[20:]
     assert worker._ftp_batch(files, config, None, 20) == files[:20]
+
+
+def test_retained_ftp_files_do_not_block_new_or_late_arrivals(monkeypatch):
+    from unittest.mock import MagicMock, call
+
+    worker = _load_worker(monkeypatch)
+    names = [f"Ventas_202611{day}.csv" for day in range(15, 31)]
+    names += [f"Ventas_202612{day}.csv" for day in range(15, 19)]
+    new = "Ventas_20261219.csv"
+    late = "Ventas_20261110.csv"
+    remote = _FakeSFTP({name: b"sales" for name in names + [new, late, "PR_old.csv", "ERR_old.csv"]})
+    remote.cwd = lambda _path: None
+    remote.nlst = lambda: list(remote.files)
+    remote.retrbinary = lambda command, write: write(remote.files[command[5:]])
+    remote.quit = lambda: None
+    monkeypatch.setattr(worker, "get_ftp_client", lambda *_: remote)
+    monkeypatch.setattr(worker, "insert_load_log", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "run_local_risk_analysis_if_possible", lambda *a, **kw: None)
+    db = MagicMock()
+    query = db.table.return_value
+    for method in ("select", "eq", "order", "limit"):
+        getattr(query, method).return_value = query
+    history = [dict(archivo=name, records_processed=0, duplicates="12") for name in reversed(names)]
+    query.execute.return_value.data = history
+    monkeypatch.setattr(worker, "supabase", db)
+    processed = []
+
+    def process(config, name, content):
+        processed.append(name)
+        return (0, [], {"duplicate_skipped": 12}) if name in names else (1, [], {})
+
+    monkeypatch.setattr(worker, "process_file_logic", process)
+    config = dict(id="store", mall_id="mall", nombre="Test", sftp_protocol="FTP",
+                  accion_post_procesado="NINGUNA", constants_config={"_remote_file_order": "newest"})
+    worker.process_local_files(config)
+    db.table.assert_not_called()
+    assert processed[0] == new and late not in processed
+
+    processed.clear()
+    config["constants_config"]["_ftp_prioritize_unseen"] = True
+    worker.process_local_files(config)
+    assert processed == [new, late] + names[:18]
+    query.eq.assert_has_calls([call("mall_id", "mall"), call("local_id", "store"),
+                               call("canal", "FTP"), call("estado", "exito")])
+    assert remote.renames == []
+
+    # A restart must still allow the two previously deferred files to be rechecked.
+    query.execute.return_value.data = [
+        dict(archivo=name, records_processed=1) for name in reversed(processed)
+    ] + history
+    processed.clear()
+    worker.process_local_files(config)
+    assert processed[:2] == names[-2:]
+    assert len(processed) == 20
+
+    query.execute.side_effect = RuntimeError("offline")
+    processed.clear()
+    worker.process_local_files(config)
+    assert processed == [new] + list(reversed(names))[:19]

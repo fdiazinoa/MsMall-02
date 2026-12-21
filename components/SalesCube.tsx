@@ -11,7 +11,7 @@ import { useFormatCurrency } from '../hooks/useFormatCurrency';
 
 const diagnosticStyle = (code: string) => {
     if (code === 'SH') return 'bg-slate-100 text-slate-600';
-    if (code === 'EC' || code === 'SC') return 'bg-red-50 text-red-700';
+    if (code === 'EC' || code === 'SC' || code === 'SA') return 'bg-red-50 text-red-700';
     return 'bg-amber-50 text-amber-800';
 };
 
@@ -447,7 +447,7 @@ export const SalesCube: React.FC = () => {
                                             const code = detail?.code;
                                             const explanation = detail && [
                                                 col, code ? cubeData.legend[code] : detail.note,
-                                                detail.channel, detail.at && new Date(detail.at).toLocaleString()
+                                                detail.channel, detail.deadline && `Vence ${new Date(detail.deadline).toLocaleString()}`, detail.at && new Date(detail.at).toLocaleString()
                                             ].filter(Boolean).join(' · ');
                                             const isZero = !cubeData.legend && !val;
                                             const isTotal = col === 'TOTAL_FILA';

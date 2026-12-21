@@ -2,7 +2,8 @@
 import logging
 import os
 from collections import Counter
-from datetime import date
+from datetime import date, datetime, timezone
+from services import sales_trace
 
 import pandas as pd
 
@@ -14,6 +15,20 @@ LEGEND = {
     "DUP": "Duplicados rechazados sin ventas registradas",
     "SH": "Histórico insuficiente para determinar la causa",
 }
+
+
+TRACE_LEGEND = {
+    "SA": "Ausencia de envío confirmada tras el vencimiento",
+    "PE": "Dentro del plazo de entrega",
+    "FE": "Fecha omitida en la respuesta completa",
+    "FD": "Ventas recibidas de otra fecha",
+}
+
+
+def store_columns(diagnose):
+    if not diagnose:
+        return "id, nombre"
+    return "id,nombre,activo" + (",calendar:constants_config->_delivery_calendar" if sales_trace.enabled() else "")
 
 
 def enabled(grouping):
@@ -55,7 +70,11 @@ def load_events(db, mall, ids, start, end):
     fields = ("requested_start_date", "requested_end_date", "date_min", "date_max",
               "probe", "reason", "zero_data_reason", "connection_error", "records_received",
               "processing_error_count", "duplicate_skipped")
-    projection = "local_id,canal,fecha_hora,records_processed,error_count," + ",".join(
+    trace = sales_trace.enabled()
+    if trace:
+        fields += ("source", "received_dates", "response_complete", "failed_dates", "outside_period",
+                   "rows_rejected", "part_valid", "chunk_total", "chunk_index", "batch_row_count")
+    projection = "local_id,canal,fecha_hora,records_processed,error_count,batch_id,estado," + ",".join(
         f"{field}:metadata->{field}" for field in fields
     )
     latest = {}
@@ -66,6 +85,9 @@ def load_events(db, mall, ids, start, end):
             f"and(metadata->>{field}.gte.{start},metadata->>{field}.lte.{end})"
             for field in ("requested_start_date", "date_min")
         )
+        if trace:
+            filters += f",and(metadata->>requested_start_date.lte.{end},metadata->>requested_end_date.gte.{start})"
+        events = []
         offset = 0
         while True:
             query = (db.table("logs_carga").select(projection).eq("mall_id", mall)
@@ -74,22 +96,29 @@ def load_events(db, mall, ids, start, end):
                 query = query.in_("local_id", sorted(ids))
             rows = (query.order("fecha_hora", desc=True).order("id", desc=True)
                     .range(offset, offset + 499).execute().data or [])
-            for event in rows:
-                local = str(event["local_id"])
-                if local not in ids:
-                    continue
-                result = classify(event)
-                if result and start <= result[0] <= end:
-                    day, code = result
-                    latest.setdefault((local, day), {
-                        "code": code, "channel": event.get("canal"), "at": event["fecha_hora"],
-                    })
+            events.extend(e for e in rows if str(e["local_id"]) in ids and not e.get("probe"))
             if len(rows) < 500:
-                return latest
+                break
             offset += len(rows)
+        for event in sales_trace.joined_batches(events) if trace else events:
+            if event.get("reason") == "no_new_file":
+                continue
+            result = classify(event)
+            statuses = dict(sales_trace.missing_days(event, start, end)) if trace else {}
+            if result and start <= result[0] <= end:
+                day, code = result
+                if code != "SH" and not (code == "SD" and event.get("response_complete") is False):
+                    statuses[day] = code
+                else:
+                    statuses.setdefault(day, "SH")
+            for day, code in statuses.items():
+                latest.setdefault((str(event["local_id"]), day), {
+                    "code": code, "channel": event.get("canal"), "at": event["fecha_hora"],
+                })
+        return latest
     except Exception:
         logging.getLogger(__name__).warning("Evidencia del cubo no disponible para mall %s", mall)
-        return {}
+        return None
 
 
 def zero_notes(db, mall, keys, metric):
@@ -165,7 +194,10 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
     missing = {i for i in included if covered[i] < len(days)}
     events = load_events(db, mall, missing, start, end) if missing else {}
     by_name = {name: i for i, name in display.items()}
-    cube["legend"] = LEGEND
+    trace = sales_trace.enabled()
+    cube["legend"] = {**LEGEND, **TRACE_LEGEND} if trace else LEGEND
+    now = datetime.now(timezone.utc)
+    calendars = {str(s["id"]): sales_trace.calendar_entries(s.get("calendar")) for s in stores}
     zeros = {}
     for row in cube["data"]:
         if row.get("row_type") == "group":
@@ -176,7 +208,10 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
         for day, label in days.items():
             key = local, day
             if key not in present:
-                diagnostics[label] = events.get(key, {"code": "SH"})
+                detail = (events or {}).get(key)
+                if trace and events is not None and not detail:
+                    detail = sales_trace.deadline_status(calendars.get(local, {}).get(day), now)
+                diagnostics[label] = detail or {"code": "SH"}
             elif row[label] == 0:
                 zeros[key] = diagnostics[label] = {
                     "note": "Saldo registrado en cero. Declaración de origen sin verificar."

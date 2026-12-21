@@ -629,7 +629,7 @@ class ExportService:
     ) -> io.BytesIO:
         # Same logic as get_sales_cube in main.py but exporting
         diagnose = mall_id and cube_diagnostics.enabled(agrupacion)
-        stores_query = self.supabase.table("locales").select("id, nombre, activo" if diagnose else "id, nombre")
+        stores_query = self.supabase.table("locales").select(cube_diagnostics.store_columns(diagnose))
         if mall_id:
             stores_query = stores_query.eq("mall_id", mall_id)
         if local_id:
@@ -744,7 +744,8 @@ class ExportService:
                             cell.value = code
                         message = cube["legend"].get(code) or detail.get("note")
                         cell.comment = Comment(" · ".join(filter(None, [
-                            message, detail.get("channel"), detail.get("at")
+                            message, detail.get("channel"), detail.get("at"),
+                            f"Vence {detail['deadline']}" if detail.get("deadline") else None
                         ])), "MsMall")
                     if col_idx == 1:
                         cell.font = Font(bold=True)

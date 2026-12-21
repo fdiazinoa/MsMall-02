@@ -89,3 +89,25 @@ def test_excel(monkeypatch):
         DAY, DAY, "dia", "total_neto", "mall"))).active
     assert ws["B5"].value == ws["C7"].value == 12
     assert ws["B6"].value == "SH" and ws["B6"].comment
+
+
+def test_trace_calendar_and_evidence_precedence(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    past = {"deadline": "2020-01-01T12:00:00Z", "absence_verified_at": "2020-01-02T00:00:00Z",
+            "reference": "check", "history_complete": True}
+    monkeypatch.setitem(STORES[0], "calendar", {DAY: past, "2026-12-02": {"deadline": "2099-01-01T00:00:00Z"}})
+    a = cube(database({}), [])["data"][0]
+    assert [v["code"] for v in a["diagnostics"].values()] == ["SA", "PE"]
+    event = dict(local_id="a", fecha_hora=DAY, requested_start_date="2026-11-29",
+                 requested_end_date="2026-12-02", received_dates=["2026-11-30"],
+                 response_complete=True, estado="exito")
+    a = cube(database({"logs_carga": [event]}), [])["data"][0]
+    assert a["diagnostics"]["01/12"]["code"] == "FE"
+    event["received_dates"] = ["2026-11-28"]
+    a = cube(database({"logs_carga": [event]}), [])["data"][0]
+    assert a["diagnostics"]["01/12"]["code"] == "FD"
+    event["response_complete"] = False
+    a = cube(database({"logs_carga": [event]}), [])["data"][0]
+    assert a["diagnostics"]["01/12"]["code"] == "SH"
+    a = cube(database({"logs_carga": [event]}), [dict(local_id="a", fecha=DAY, total_neto=10)])["data"][0]
+    assert "01/12" not in a["diagnostics"]

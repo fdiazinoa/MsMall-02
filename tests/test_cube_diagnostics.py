@@ -111,3 +111,19 @@ def test_trace_calendar_and_evidence_precedence(monkeypatch):
     assert a["diagnostics"]["01/12"]["code"] == "SH"
     a = cube(database({"logs_carga": [event]}), [dict(local_id="a", fecha=DAY, total_neto=10)])["data"][0]
     assert "01/12" not in a["diagnostics"]
+
+
+def test_portal_error_requires_matching_evidence_and_clears_after_sale(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    event = dict(local_id="a", source="client_portal", estado="error", error_count=1,
+                 records_processed=0, fecha_hora=DAY, requested_start_date=DAY,
+                 requested_end_date=DAY, received_dates=[DAY])
+    assert diag.classify(event) == (DAY, "EC")
+    assert diag.classify(dict(event, received_dates=[])) == (DAY, "SH")
+    event.update(requested_end_date="2026-12-02", insertion_error_dates=[DAY])
+    db = database({"logs_carga": [event]})
+    details = cube(db, [])["data"][0]["diagnostics"]
+    assert details["01/12"]["code"] == "EC"
+    assert details["02/12"]["code"] == "SH"
+    sales = [dict(local_id="a", fecha=DAY, total_neto=10)]
+    assert "01/12" not in cube(db, sales)["data"][0]["diagnostics"]

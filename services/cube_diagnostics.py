@@ -51,7 +51,10 @@ def classify(event):
     code = "SH"
     if event.get("records_processed", 0) == 0:
         reason = event.get("zero_data_reason")
-        if start and event.get("connection_error"):
+        if (start and event.get("source") == "client_portal" and event.get("estado") == "error"
+                and event.get("error_count") and event.get("received_dates") == [start]):
+            code = "EC"
+        elif start and event.get("connection_error"):
             code = "SC"
         elif start and reason in ("empty_file", "headers_only"):
             code = "ASD"
@@ -72,7 +75,7 @@ def load_events(db, mall, ids, start, end):
               "processing_error_count", "duplicate_skipped")
     trace = sales_trace.enabled()
     if trace:
-        fields += ("source", "received_dates", "response_complete", "failed_dates", "outside_period",
+        fields += ("source", "insertion_error_dates", "received_dates", "response_complete", "failed_dates", "outside_period",
                    "rows_rejected", "part_valid", "chunk_total", "chunk_index", "batch_row_count")
     projection = "local_id,canal,fecha_hora,records_processed,error_count,batch_id,estado," + ",".join(
         f"{field}:metadata->{field}" for field in fields
@@ -86,6 +89,7 @@ def load_events(db, mall, ids, start, end):
             for field in ("requested_start_date", "date_min")
         )
         if trace:
+            filters += f",and(metadata->>source.eq.client_portal,metadata->>date_min.lte.{end},metadata->>date_max.gte.{start})"
             filters += f",and(metadata->>requested_start_date.lte.{end},metadata->>requested_end_date.gte.{start})"
         events = []
         offset = 0
@@ -111,6 +115,11 @@ def load_events(db, mall, ids, start, end):
                     statuses[day] = code
                 else:
                     statuses.setdefault(day, "SH")
+            if (trace and event.get("source") == "client_portal" and event.get("estado") in ("error", "parcial")
+                    and event.get("error_count")):
+                for day in event.get("insertion_error_dates") or []:
+                    if start <= day <= end:
+                        statuses[day] = "EC"
             for day, code in statuses.items():
                 latest.setdefault((str(event["local_id"]), day), {
                     "code": code, "channel": event.get("canal"), "at": event["fecha_hora"],

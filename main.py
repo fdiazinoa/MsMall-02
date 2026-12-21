@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from typing import List, Optional, Dict, Any, Tuple, Set
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Depends, Query, Request, status, Body
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form, Depends, Query, Request, status, Body
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.encoders import jsonable_encoder
 from starlette.concurrency import run_in_threadpool
@@ -94,6 +94,7 @@ from services.connection_monitor_service import (
 from services.date_parsing_service import normalize_sale_date
 from services.dashboard_analytics_service import DashboardAnalyticsService
 from services.mall_comparison_service import MallComparisonService
+from services import sales_trace
 from services.load_log_service import build_load_log_payload, insert_load_log_row
 from services.audit_status_service import load_annual_audit_status
 from services.sales_gap_service import (
@@ -112,6 +113,7 @@ from services.sql_backup_schedule_service import SQLBackupScheduleService, SQLBa
 from services.windows_backup_package_service import WindowsBackupPackageRequest, build_windows_package
 from services.import_backup_schedule_service import ImportBackupScheduleService, BackupSchedule
 from services.import_backup_quota_service import ImportBackupQuotaService, BackupPolicy, BackupQuotaError
+from services import cube_diagnostics
 from services.sales_cube_query_service import fetch_sales_cube_daily_aggregates
 from services.missing_days_email_service import (
     DEFAULT_CONSOLIDATED_BODY_TEMPLATE,
@@ -2005,6 +2007,8 @@ def process_file_content(
     mapping = config.get("mapping", {})
     constants = config.get("constants", {})
     period = ftp_sale_period(config)
+    trace = config.get("_sales_trace")
+    observed = set()
     decimal_separator = constants.get("_decimal_separator", ".")
     import_cutoff_date = _parse_import_cutoff_date(config.get("fecha_corte_importacion"))
     tipo_archivo = config.get("tipo_archivo", "CSV").upper()
@@ -2126,6 +2130,10 @@ def process_file_content(
                 no_header_mode = emergency_no_header
                 line_offset = emergency_line_offset
 
+        if trace is not None:
+            trace["records_received"] = len(raw_rows)
+            if not raw_rows and detected_has_header:
+                trace["zero_data_reason"] = "headers_only"
         if not raw_rows:
             return 0, [{
                 "linea": 0,
@@ -2232,6 +2240,8 @@ def process_file_content(
                     errors.append({"linea": line_no, "error": f"Formato de fecha inválido: {raw_date}"})
                     continue
 
+                if trace is not None:
+                    observed.add(normalized_date)
                 if period and not period[0] <= normalized_date <= period[1]:
                     if period_stats is not None:
                         period_stats["outside_period"] = period_stats.get("outside_period", 0) + 1
@@ -2366,6 +2376,11 @@ def process_file_content(
                 factura_limpia = str(new_r['factura_no']).strip().strip("'\"")
                 new_r['factura_no'] = factura_limpia if factura_limpia else None
             
+            # Portal time is optional. Omission lets PostgreSQL apply the insert
+            # default and leaves an existing invoice's time untouched on update.
+            if config.get("_portal_local_id") and not new_r.get("hora"):
+                new_r.pop("hora", None)
+
             # Normalizar campos de hora (hora, hora_transaccion)
             for time_col in ['hora', 'hora_transaccion']:
                 if time_col in new_r and new_r[time_col]:
@@ -2445,6 +2460,10 @@ def process_file_content(
             final_records.append(new_r)
         
         records_to_insert = final_records
+        if trace is not None:
+            trace["received_dates"] = sorted(observed)
+            trace["resolved_local_ids"] = sorted({str(r["local_id"]) for r in final_records})
+            trace["rows_rejected"] = len(errors)
 
         def _dedupe_key(row: Dict[str, Any]) -> Optional[str]:
             local_id = row.get("local_id")
@@ -2499,6 +2518,26 @@ def process_file_content(
             if inserts:
                 supabase.table("ventas").insert(inserts).execute()
 
+        def _upsert_chunk(chunk: List[Dict[str, Any]]) -> None:
+            try:
+                # Preferred path: true DB-level upsert on (local_id, fecha, factura_no).
+                res = supabase.table("ventas").upsert(
+                    chunk,
+                    on_conflict="local_id,fecha,factura_no"
+                ).execute()
+                logger.info(f"Respuesta upsert ventas: {res}")
+            except Exception as e:
+                msg = str(e).lower()
+                if "no unique" in msg or "on conflict" in msg:
+                    logger.warning(
+                        "No existe constraint única para upsert en ventas(local_id,fecha,factura_no). "
+                        "Aplicando fallback de update/insert por aplicación."
+                    )
+                    _upsert_chunk_without_unique_constraint(chunk)
+                else:
+                    logger.error(f"Error insertando/upsert chunk: {e}")
+                    raise
+
         if dry_run:
             return len(records_to_insert), errors
 
@@ -2515,34 +2554,34 @@ def process_file_content(
                     no_key_records.append(row)
             records_to_insert = list(deduped_records.values()) + no_key_records
 
-            # Batch upsert in chunks of 100
-            for i in range(0, len(records_to_insert), 100):
-                chunk = records_to_insert[i:i+100]
-
-                if i == 0:
+            # PostgREST uses one column list per request. Split only after
+            # deduplication so the last occurrence of each invoice still wins.
+            batches = [records_to_insert]
+            if config.get("_portal_local_id"):
+                batches = [[r for r in records_to_insert if ("hora" in r) == has_time]
+                           for has_time in (True, False)]
+            chunks = (batch[i:i+100] for batch in batches for i in range(0, len(batch), 100))
+            processed = 0
+            for chunk in chunks:
+                if processed == 0:
                     fechas_muestra = [r.get('fecha') for r in chunk[:3]]
                     logger.info(f"Insertando/actualizando ventas con fechas: {fechas_muestra}")
                     logger.info(f"Muestra registro completo: {chunk[0]}")
 
                 try:
-                    # Preferred path: true DB-level upsert on (local_id, fecha, factura_no).
-                    res = supabase.table("ventas").upsert(
-                        chunk,
-                        on_conflict="local_id,fecha,factura_no"
-                    ).execute()
-                    logger.info(f"Respuesta upsert ventas: {res}")
-                except Exception as e:
-                    msg = str(e).lower()
-                    if "no unique" in msg or "on conflict" in msg:
-                        logger.warning(
-                            "No existe constraint única para upsert en ventas(local_id,fecha,factura_no). "
-                            "Aplicando fallback de update/insert por aplicación."
-                        )
-                        _upsert_chunk_without_unique_constraint(chunk)
-                    else:
-                        logger.error(f"Error insertando/upsert chunk: {e}")
-                        raise e
-                
+                    _upsert_chunk(chunk)
+                except Exception as exc:
+                    if not config.get("_portal_local_id"):
+                        raise
+                    if trace is not None:
+                        days = sorted({row["fecha"] for row in chunk})
+                        trace.update(insertion_error_dates=days, date_min=days[0], date_max=days[-1])
+                    # Earlier requests were committed independently by PostgREST.
+                    if processed:
+                        _invalidate_dashboard_cache(mall_id)
+                    return processed, errors + [{"linea": 0, "error": str(exc)}]
+                processed += len(chunk)
+
         inserted_count = len(records_to_insert)
         if inserted_count > 0:
             invalidated = _invalidate_dashboard_cache(mall_id)
@@ -2566,7 +2605,8 @@ async def root():
 async def ingesta_ventas(
     file: UploadFile = File(...), 
     operator_ctx: Dict[str, Any] = Depends(require_it_or_admin_access),
-    mall_id: str = Depends(get_current_mall)
+    mall_id: str = Depends(get_current_mall),
+    period_start: str = Form(""), period_end: str = Form(""),
 ):
     """
     Endpoint principal para que los locales envíen sus ventas diarias.
@@ -2604,7 +2644,13 @@ async def ingesta_ventas(
             }
         }
         
+        trace = sales_trace.period((period_start, period_end))
+        if sales_trace.enabled():
+            config["_sales_trace"] = trace
         count, errors = process_file_content(content, file.filename, config, batch_id, mall_id)
+        resolved = trace.get("resolved_local_ids", [])
+        if trace:
+            trace["response_complete"] = bool(len(resolved) == 1 and not errors)
         
         estado = "exito" if count > 0 and not errors else "parcial" if count > 0 else "error"
         mensaje = f"Procesado: {count} registros."
@@ -2621,7 +2667,8 @@ async def ingesta_ventas(
             canal="API",
             records_processed=count,
             error_count=len(errors or []),
-            metadata={"source": "direct_ingest_api"},
+            local_id=resolved[0] if len(resolved) == 1 and not errors else None,
+            metadata={"source": "direct_ingest_api", **trace},
         )
         
         return {
@@ -4989,6 +5036,7 @@ async def _execute_manual_endpoint_impl(
                 records_processed=records_processed,
                 error_count=error_count,
                 metadata={
+                    **result.get("sales_trace", {}),
                     "source": "manual_api_webservice_import",
                     "worker_source": result.get("worker_source") or "worker_api_import",
                     "provider": result.get("provider") or api_provider_name(config_data),
@@ -5136,7 +5184,7 @@ async def _execute_manual_endpoint_impl(
                 canal=protocolo,
                 records_processed=0,
                 error_count=1,
-                metadata={"source": execution_source, "connection_error": error_msg},
+                metadata={"source": execution_source, **sales_trace.period(period), "connection_error": error_msg},
             )
             _record_manual_execution(config_data, source=execution_source)
             raise HTTPException(status_code=500, detail=f"Error de conexión remota ({protocolo}): {error_msg}")
@@ -5156,7 +5204,8 @@ async def _execute_manual_endpoint_impl(
                 canal=protocolo,
                 records_processed=0,
                 error_count=len(detalles_errores),
-                metadata={"source": execution_source, "empty_payload": True},
+                metadata={"source": execution_source, **sales_trace.period(period), "empty_payload": True,
+                          **({"zero_data_reason": "empty_file"} if sales_trace.enabled() else {})},
             )
             _record_manual_execution(config_data, source=execution_source)
             renaming_error = None
@@ -5174,7 +5223,9 @@ async def _execute_manual_endpoint_impl(
                 "renaming_error": renaming_error
             })
 
-        period_stats = {}
+        period_stats = sales_trace.period(period)
+        if sales_trace.enabled():
+            config_data = dict(config_data, _sales_trace=period_stats)
         registros_exito, detalles_errores = process_file_content(
             content,
             source_filename,
@@ -5328,7 +5379,8 @@ async def get_sales_cube(request: CubeRequest, mall_id: str = Depends(get_curren
             return row
 
         # 1. Fetch Locales (Store Map) - Filtered by Mall
-        stores_res = supabase.table("locales").select("id, nombre").eq("mall_id", mall_id).execute()
+        diagnose = cube_diagnostics.enabled(request.agrupacion)
+        stores_res = supabase.table("locales").select(cube_diagnostics.store_columns(diagnose)).eq("mall_id", mall_id).execute()
         stores = stores_res.data or []
         store_map = {str(s['id']): s['nombre'] for s in stores}
         allowed_local_ids = list(store_map.keys())
@@ -5382,6 +5434,12 @@ async def get_sales_cube(request: CubeRequest, mall_id: str = Depends(get_curren
             )
         sales_data = [_normalize_cube_totals_row(dict(row)) for row in sales_rows]
         
+        if diagnose:
+            return cube_diagnostics.daily_cube(
+                supabase, custom_fields_service, mall_id, stores, allowed_local_ids,
+                sales_data, snapshot, request.custom_dimension_key, request.metrica,
+                request.fecha_inicio, request.fecha_fin,
+            )
         if not sales_data:
             # Return empty structure if no sales found
             return {"columns": ["local_nombre", "TOTAL_FILA"], "data": [], "grand_totals": {}}

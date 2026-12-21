@@ -436,3 +436,82 @@ def test_legacy_account_with_no_mall_evidence_is_not_shown_globally(mall_admin):
     for mall in (MALL, other_mall):
         assert orphan not in {row['id'] for row in client.get('/api/v1/admin/portal/clients', params={'mall_id': mall}).json()}
     assert client.post('/api/v1/admin/portal/grants', json={'user_id': orphan, 'local_id': LOCAL}).status_code == 403
+
+
+def test_declared_period_traced_and_bound_to_request(portal, monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    client, db = portal
+    req = str(uuid4())
+    def submit(end):
+        return post(client, "import", request_id=req, period_start="2026-11-15", period_end=end)
+    assert submit("2026-11-14").status_code == 422
+    assert submit("2026-11-16").status_code == 200
+    assert submit("2026-11-17").status_code == 409
+    assert len(db.rows["ventas"]) == 1
+    meta = db.rows["logs_carga"][-1]["metadata"]
+    assert meta["requested_start_date"] == "2026-11-15"
+    assert meta["received_dates"] == ["2026-11-16"]
+    assert meta["response_complete"]
+
+
+def test_portal_mixed_hours_use_default_and_keep_existing_time(portal, monkeypatch):
+    client, db = portal
+    calls = []
+    upsert = Query.upsert
+
+    def check_columns(query, payload, on_conflict=None):
+        if query.table == 'ventas':
+            assert len({frozenset(row) for row in payload}) == 1
+            calls.append(payload)
+        return upsert(query, payload, on_conflict)
+
+    monkeypatch.setattr(Query, 'upsert', check_columns)
+    raw = (b'Invoice,Date,Gross,Tax,Net,Hour\n'
+           b'001,2026-11-16,118,18,100,13:05:00\n'
+           b'002,2026-11-16,118,18,100,\n')
+    mapping = json.dumps(dict(MAPPING, hora='Hour'))
+    assert post(client, 'import', raw, mapping=mapping, request_id=str(uuid4())).json()['records_processed'] == 2
+    assert len(calls) == 2
+    assert post(client, 'import', request_id=str(uuid4())).json()['status'] == 'success'
+    assert 'hora' not in calls[-1][0]
+    sales = {row['factura_no']: row for row in db.rows['ventas']}
+    assert sales['001']['hora'] == '13:05:00'
+    assert 'hora' not in sales['002']
+
+
+def test_portal_logs_only_dates_of_failed_chunk(portal, monkeypatch):
+    client, db = portal
+    monkeypatch.setenv('SALES_CUBE_TRACE', 'true')
+    execute = Query.execute
+
+    def fail_write(query):
+        if query.table == 'ventas' and query.action == 'upsert':
+            raise RuntimeError('pilot insert failed')
+        return execute(query)
+
+    monkeypatch.setattr(Query, 'execute', fail_write)
+    result = post(client, 'import', request_id=str(uuid4()), period_start='2026-11-15', period_end='2026-11-17')
+    assert result.json()['status'] == 'error'
+    log = db.rows['logs_carga'][0]
+    assert log['metadata']['insertion_error_dates'] == ['2026-11-16']
+    assert log['metadata']['date_min'] == log['metadata']['date_max'] == '2026-11-16'
+
+
+def test_partial_portal_insert_counts_only_committed_batch(portal, monkeypatch):
+    client, db = portal
+    monkeypatch.setenv('SALES_CUBE_TRACE', 'true')
+    execute = Query.execute
+
+    def reject_second_batch(query):
+        if query.table == 'ventas' and query.action == 'upsert' and 'hora' not in query.payload[0]:
+            raise RuntimeError('rejected')
+        return execute(query)
+
+    monkeypatch.setattr(Query, 'execute', reject_second_batch)
+    raw = (b'Invoice,Date,Gross,Tax,Net,Hour\n'
+           b'001,2026-11-16,118,18,100,13:05:00\n'
+           b'002,2026-11-17,118,18,100,\n')
+    result = post(client, 'import', raw, mapping=json.dumps(dict(MAPPING, hora='Hour')),
+                  request_id=str(uuid4())).json()
+    assert result['status'] == 'partial' and result['records_processed'] == 1
+    assert db.rows['logs_carga'][0]['metadata']['insertion_error_dates'] == ['2026-11-17']

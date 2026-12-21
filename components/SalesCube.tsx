@@ -9,6 +9,12 @@ import {
 import { DateRange } from '../types';
 import { useFormatCurrency } from '../hooks/useFormatCurrency';
 
+const diagnosticStyle = (code: string) => {
+    if (code === 'SH') return 'bg-slate-100 text-slate-600';
+    if (code === 'DIF' || code === 'EC' || code === 'SC' || code === 'SA') return 'bg-red-50 text-red-700';
+    return 'bg-amber-50 text-amber-800';
+};
+
 const DEFAULT_RAILWAY_BASE_URL = 'https://msmall-02-production.up.railway.app';
 
 const normalizeBase = (value: string): string => {
@@ -410,6 +416,15 @@ export const SalesCube: React.FC = () => {
                         </div>
                     </div>
 
+                    {cubeData.legend && (
+                        <div className="flex flex-wrap gap-x-4 gap-y-2 border-b px-4 py-3 text-xs text-slate-600">
+                            {Object.entries(cubeData.legend as Record<string, string>).map(([code, label]) => (
+                                <span key={code}><b className={`rounded px-1.5 py-0.5 ${diagnosticStyle(code)}`}>{code}</b> {label}</span>
+                            ))}
+                            {cubeData.reconciliation && <span>{cubeData.reconciliation}</span>}
+                            <span>ⓘ Consulta el detalle del saldo cero</span>
+                        </div>
+                    )}
                     <div className="flex-1 overflow-auto relative">
                         <table className="w-full text-left border-collapse">
                             <thead className="bg-slate-50 sticky top-0 z-20 shadow-sm">
@@ -429,7 +444,14 @@ export const SalesCube: React.FC = () => {
                                     <tr key={rIdx} className={`transition-colors ${row.row_type === 'group' ? 'bg-slate-50/80 hover:bg-slate-100/80' : 'hover:bg-indigo-50/30'}`}>
                                         {cubeData.columns.map((col: string, cIdx: number) => {
                                             const val = row[col];
-                                            const isZero = val === 0 || !val;
+                                            const detail = row.diagnostics?.[col];
+                                            const code = detail?.code;
+                                            const indicator = code || detail?.warning;
+                                            const explanation = detail && [
+                                                col, indicator, indicator && cubeData.legend[indicator], detail.note, detail.difference,
+                                                detail.channel, detail.deadline && `Vence ${new Date(detail.deadline).toLocaleString()}`, detail.at && new Date(detail.at).toLocaleString()
+                                            ].filter(Boolean).join(' · ');
+                                            const isZero = !cubeData.legend && !val;
                                             const isTotal = col === 'TOTAL_FILA';
                                             const isSticky = cIdx === 0;
 
@@ -441,7 +463,12 @@ export const SalesCube: React.FC = () => {
                                                         ${isTotal ? 'bg-slate-50 font-bold text-indigo-700' : ''}
                                                     `}
                                                 >
-                                                    {isSticky ? val : (
+                                                    {isSticky ? val : detail ? (
+                                                        <span title={explanation} aria-label={explanation} tabIndex={0}
+                                                            className={`cursor-help rounded px-2 py-1 font-semibold ${indicator ? diagnosticStyle(indicator) : 'text-slate-700'}`}>
+                                                            {code || `${formatValue(val)} ${detail.warning || 'ⓘ'}`}
+                                                        </span>
+                                                    ) : (
                                                         <span className={isZero ? 'text-slate-300 font-light' : row.row_type === 'group' ? 'text-slate-800 font-bold' : 'text-slate-600 font-medium'}>
                                                             {isZero ? '-' : formatValue(val)}
                                                         </span>

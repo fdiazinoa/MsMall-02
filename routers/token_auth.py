@@ -20,6 +20,7 @@ from services.exporter_sales_promotion_service import (
     prepare_exporter_sales_rows,
     promote_exporter_rows_to_sales,
 )
+from services import sales_trace
 from services.load_log_service import build_load_log_payload, insert_load_log_row
 
 try:
@@ -1168,6 +1169,7 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
     granularity = _normalize_granularity(meta.get("granularity"))
     batch_id = _as_str_or_none(meta.get("batch_id"))
     local_nombre: Optional[str] = None
+    persist_rows: List[Dict[str, Any]] = []
     log_written = False
 
     def _write_webservice_log(
@@ -1192,6 +1194,7 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
             records_processed=records_processed,
             error_count=error_count,
             metadata={
+                **sales_trace.exporter(meta, rows, persist_rows, estado == "exito"),
                 "source": "exporter_sync_ingest",
                 "origin": "MsExportador",
                 "channel_family": "ERP_WEBSERVICE",
@@ -1250,7 +1253,6 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
             raise HTTPException(status_code=422, detail="El local existe pero no tiene codigo_interno configurado en MsMall")
 
         errors: List[str] = []
-        persist_rows: List[Dict[str, Any]] = []
         contract_type = (
             _as_str_or_none(meta.get("contract_type"))
             or _as_str_or_none((exporter_cfg or {}).get("contract_type"))
@@ -1298,7 +1300,7 @@ def _process_exporter_sync_ingest_payload(payload: Dict[str, Any], svc: "TokenSe
                 records_processed=0,
                 error_count=len(errors),
                 detalles=_exporter_validation_details(errors),
-                extra_metadata={"validation_errors": errors[:20]},
+                extra_metadata={"validation_errors": errors[:20], **({"records_rejected": len(rows)} if sales_trace.enabled() else {})},
             )
             raise HTTPException(status_code=422, detail=f"Payload exporter invalido: {details}")
 

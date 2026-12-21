@@ -1,0 +1,248 @@
+"""Read-only daily diagnostics. Keep evidence out of the financial pivot."""
+import logging
+import os
+from collections import Counter
+from datetime import date, datetime, timezone
+from services import sales_reconciliation, sales_trace
+
+import pandas as pd
+
+LEGEND = {
+    "ASD": "Archivo vacío o solo con encabezados",
+    "SC": "Fallo de conexión documentado",
+    "SD": "Respuesta sin datos",
+    "EC": "Error de procesamiento",
+    "DUP": "Duplicados rechazados sin ventas registradas",
+    "SH": "Histórico insuficiente para determinar la causa",
+}
+
+
+TRACE_LEGEND = {
+    "SA": "Ausencia de envío confirmada tras el vencimiento",
+    "PE": "Dentro del plazo de entrega",
+    "FE": "Fecha omitida en la respuesta completa",
+    "FD": "Ventas recibidas de otra fecha",
+}
+
+
+def store_columns(diagnose):
+    if not diagnose:
+        return "id, nombre"
+    return "id,nombre,activo" + (",calendar:constants_config->_delivery_calendar" if sales_trace.enabled() else "")
+
+
+def enabled(grouping):
+    return grouping.upper() == "DIA" and os.getenv("SALES_CUBE_DIAGNOSTICS", "").lower() in ("1", "true")
+
+
+def classify(event):
+    """A timestamp or an arbitrary filename alone never establishes a sales day."""
+    start = event.get("requested_start_date")
+    if not start or start != event.get("requested_end_date"):
+        start = None
+    single = event.get("date_min")
+    if not single or single != event.get("date_max"):
+        single = None
+    day = start or single
+    if not day or event.get("probe") or event.get("reason") == "no_new_file":
+        return None
+    if start and single and start != single:
+        return start, "SH"
+    code = "SH"
+    if event.get("records_processed", 0) == 0:
+        reason = event.get("zero_data_reason")
+        if (start and event.get("source") == "client_portal" and event.get("estado") == "error"
+                and event.get("error_count") and event.get("received_dates") == [start]):
+            code = "EC"
+        elif start and event.get("connection_error"):
+            code = "SC"
+        elif start and reason in ("empty_file", "headers_only"):
+            code = "ASD"
+        elif reason == "all_rows_rejected" or (start and event.get("processing_error_count")):
+            code = "EC"
+        elif start and not event.get("error_count") and (
+            event.get("reason") == "empty_response" or event.get("records_received") == 0
+        ):
+            code = "SD"
+        elif single == day and event.get("duplicate_skipped") and not event.get("error_count"):
+            code = "DUP"
+    return day, code
+
+
+def load_events(db, mall, ids, start, end):
+    fields = ("requested_start_date", "requested_end_date", "date_min", "date_max",
+              "probe", "reason", "zero_data_reason", "connection_error", "records_received",
+              "processing_error_count", "duplicate_skipped")
+    trace = sales_trace.enabled()
+    if trace:
+        fields += ("source", "insertion_error_dates", "received_dates", "response_complete", "failed_dates", "outside_period",
+                   "rows_rejected", "part_valid", "chunk_total", "chunk_index", "batch_row_count")
+    projection = "local_id,canal,fecha_hora,records_processed,error_count,batch_id,estado," + ",".join(
+        f"{field}:metadata->{field}" for field in fields
+    )
+    latest = {}
+    try:
+        # Filter by commercial date, not execution time, to include late retries.
+        start, end = date.fromisoformat(start).isoformat(), date.fromisoformat(end).isoformat()
+        filters = ",".join(
+            f"and(metadata->>{field}.gte.{start},metadata->>{field}.lte.{end})"
+            for field in ("requested_start_date", "date_min")
+        )
+        if trace:
+            filters += f",and(metadata->>source.eq.client_portal,metadata->>date_min.lte.{end},metadata->>date_max.gte.{start})"
+            filters += f",and(metadata->>requested_start_date.lte.{end},metadata->>requested_end_date.gte.{start})"
+        events = []
+        offset = 0
+        while True:
+            query = (db.table("logs_carga").select(projection).eq("mall_id", mall)
+                     .or_(filters))
+            if len(ids) <= 60:
+                query = query.in_("local_id", sorted(ids))
+            rows = (query.order("fecha_hora", desc=True).order("id", desc=True)
+                    .range(offset, offset + 499).execute().data or [])
+            events.extend(e for e in rows if str(e["local_id"]) in ids and not e.get("probe"))
+            if len(rows) < 500:
+                break
+            offset += len(rows)
+        for event in sales_trace.joined_batches(events) if trace else events:
+            if event.get("reason") == "no_new_file":
+                continue
+            result = classify(event)
+            statuses = dict(sales_trace.missing_days(event, start, end)) if trace else {}
+            if result and start <= result[0] <= end:
+                day, code = result
+                if code != "SH" and not (code == "SD" and event.get("response_complete") is False):
+                    statuses[day] = code
+                else:
+                    statuses.setdefault(day, "SH")
+            if (trace and event.get("source") == "client_portal" and event.get("estado") in ("error", "parcial")
+                    and event.get("error_count")):
+                for day in event.get("insertion_error_dates") or []:
+                    if start <= day <= end:
+                        statuses[day] = "EC"
+            for day, code in statuses.items():
+                latest.setdefault((str(event["local_id"]), day), {
+                    "code": code, "channel": event.get("canal"), "at": event["fecha_hora"],
+                })
+        return latest
+    except Exception:
+        logging.getLogger(__name__).warning("Evidencia del cubo no disponible para mall %s", mall)
+        return None
+
+
+def zero_notes(db, mall, keys, metric):
+    """Check actual transactions even when the cube used a daily aggregate."""
+    notes = {}
+    if metric not in ("total_neto", "total_bruto"):
+        return notes
+    try:
+        pairs = list(keys)
+        for index in range(0, len(pairs), 40):
+            batch = pairs[index:index + 40]
+            filters = ",".join(f"and(local_id.eq.{local},fecha.eq.{day})" for local, day in batch)
+            evidence = {key: [] for key in batch}
+            offset = 0
+            while True:
+                rows = (db.table("ventas").select(f"local_id,fecha,{metric},source:metadata->>source")
+                        .eq("mall_id", mall).or_(filters).order("id")
+                        .range(offset, offset + 499).execute().data or [])
+                for row in rows:
+                    evidence[row["local_id"], row["fecha"]].append(row)
+                if len(rows) < 500:
+                    break
+                offset += len(rows)
+            for key, records in evidence.items():
+                if not records or len(records) != keys[key]:
+                    continue
+                amounts = [r[metric] for r in records]
+                if None in amounts or round(sum(amounts), 2) != 0:
+                    continue
+                if min(amounts) < 0 < max(amounts):
+                    notes[key] = "Movimientos positivos y negativos compensados"
+                elif all(v == 0 for v in amounts) and all(
+                    r.get("source") == "exporter_webservice" for r in records
+                ):
+                    notes[key] = "Importe cero declarado en MsExportador"
+    except Exception:
+        logging.getLogger(__name__).warning("No se pudo verificar el saldo cero para mall %s", mall)
+    return notes
+
+
+def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metric, start, end):
+    dates = pd.date_range(start, end)
+    labels = dates.strftime("%d/%m").tolist()
+    if len(set(labels)) != len(labels):
+        labels = dates.strftime("%d/%m/%Y").tolist()
+    days = dict(zip(dates.strftime("%Y-%m-%d"), labels))
+    allowed = set(ids)
+    names = {str(s["id"]): s["nombre"] for s in stores if str(s["id"]) in allowed}
+    counts = Counter(names.values())
+    active = {str(s["id"]) for s in stores if s.get("activo") is not False}
+    present = Counter()
+    for sale in sales:
+        key = str(sale["local_id"]), str(sale["fecha"])[:10]
+        if sale.get("transacciones", 1) or sale.get("total_neto") or sale.get("total_bruto"):
+            present[key] += sale.get("transacciones", 1)
+    included = (active & allowed) | {local for local, _ in present}
+    if not included or not days:
+        return {"columns": ["local_nombre", *labels, "TOTAL_FILA"], "data": [], "grand_totals": {}}
+
+    # Use unique pivot labels for homonyms. Placeholders have zero weight even for counts.
+    display = {i: names[i] if counts[names[i]] == 1 else f"{names[i]} ({i})" for i in included}
+    frame = pd.DataFrame([dict(r, transacciones=r.get("transacciones", 1)) for r in sales
+                          if str(r["local_id"]) in included] + [
+        dict(local_id=i, fecha=start, total_neto=0, total_bruto=0, transacciones=0)
+        for i in included - {local for local, _ in present}
+    ])
+    frame["local_id"] = frame["local_id"].astype(str)
+    frame["local_nombre"] = frame["local_id"].map(display)
+    if len(labels[0]) > 5:
+        frame.attrs["day_format"] = "%d/%m/%Y"
+    cube = service.build_cube_response(frame, "DIA", metric, start, end, snapshot, dimension)
+    covered = Counter(local for local, _ in present)
+    missing = {i for i in included if covered[i] < len(days)}
+    events = load_events(db, mall, missing, start, end) if missing else {}
+    by_name = {name: i for i, name in display.items()}
+    trace = sales_trace.enabled()
+    cube["legend"] = {**LEGEND, **TRACE_LEGEND} if trace else LEGEND
+    alerts = {}
+    if sales_reconciliation.enabled():
+        result = sales_reconciliation.inspect_days(db, mall, included, start, end, sales)
+        if result is None:
+            cube["reconciliation"] = "Conciliación no disponible. Importes sin verificar."
+        else:
+            alerts, comparable = result
+            cube["legend"] = {**cube["legend"], "DIF": "Diferencia financiera o de registros"}
+            cube["reconciliation"] = (
+                "Se compararon las ventas guardadas con el cubo. "
+                f"MsExportador permitió comparar lo recibido con lo guardado en {comparable} "
+                "combinaciones de local y día. El emisor no declara importes diarios."
+            )
+    now = datetime.now(timezone.utc)
+    calendars = {str(s["id"]): sales_trace.calendar_entries(s.get("calendar")) for s in stores}
+    zeros = {}
+    for row in cube["data"]:
+        if row.get("row_type") == "group":
+            continue
+        local = by_name[row["row_label"][2:] if dimension else row["local_nombre"]]
+        row["local_id"] = local
+        diagnostics = row["diagnostics"] = {}
+        for day, label in days.items():
+            key = local, day
+            if key in alerts and key not in present:
+                diagnostics[label] = {"code": "DIF", "note": alerts[key]}
+            elif key not in present:
+                detail = (events or {}).get(key)
+                if trace and events is not None and not detail:
+                    detail = sales_trace.deadline_status(calendars.get(local, {}).get(day), now)
+                diagnostics[label] = detail or {"code": "SH"}
+            elif row[label] == 0:
+                zeros[key] = diagnostics[label] = {
+                    "note": "Saldo registrado en cero. Declaración de origen sin verificar."
+                }
+            if key in alerts and key in present:
+                detail = diagnostics.setdefault(label, {})
+                detail.update(warning="DIF", difference=alerts[key])
+    for key, note in zero_notes(db, mall, {k: present[k] for k in zeros}, metric).items():
+        zeros[key]["note"] = note
+    return cube

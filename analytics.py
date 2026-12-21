@@ -100,7 +100,7 @@ def generate_sales_cube(
 
     # Crear columna dinámica para columnas de la matriz
     if grouping == 'DIA':
-        df['periodo'] = df['fecha'].dt.strftime('%d/%m')
+        df['periodo'] = df['fecha'].dt.strftime(df.attrs.get("day_format", "%d/%m"))
     elif grouping == 'SEMANA':
         df['periodo'] = 'W' + df['fecha'].dt.isocalendar().week.astype(str)
     elif grouping == 'MES':
@@ -136,7 +136,7 @@ def generate_sales_cube(
         if pd.isna(start_ts) or pd.isna(end_ts):
             full_periods = list(pivot.columns)
         elif grouping == 'DIA':
-            full_periods = pd.date_range(start=start_ts, end=end_ts, freq='D').strftime('%d/%m').tolist()
+            full_periods = pd.date_range(start=start_ts, end=end_ts, freq='D').strftime(df.attrs.get("day_format", "%d/%m")).tolist()
         elif grouping == 'SEMANA':
             # Keep same label format ("W<week>") as existing UI.
             full_periods = []

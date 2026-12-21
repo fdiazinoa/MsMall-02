@@ -3,7 +3,7 @@ import { portalRequest } from '../api';
 import { useAuth } from '../context/AuthProvider';
 import { UploadCloud, LogOut, CheckCircle2 } from 'lucide-react';
 
-export interface PortalLocal { id: string; nombre: string; codigo_interno: string; mall_id: string }
+export interface PortalLocal { trace_period?: boolean; id: string; nombre: string; codigo_interno: string; mall_id: string }
 type Mapping = Record<string, string>;
 type Options = { date_format: string; decimal_separator: string };
 type RowError = { linea: number; error: string };
@@ -27,6 +27,8 @@ export function ClientPortal() {
   const { session, signOut } = useAuth();
   const token = session.access_token;
   const [selectedLocal, setSelectedLocal] = useState<PortalLocal | null>(null);
+  const [periodStart, setPeriodStart] = useState('');
+  const [periodEnd, setPeriodEnd] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [tableIndex, setTableIndex] = useState(0);
   const [hasHeader, setHasHeader] = useState(true);
@@ -64,6 +66,7 @@ export function ClientPortal() {
   }
   function resetAnalysis() { invalidate(); setAnalysis(null); setMapping({}); }
   function chooseFile(next: File | null) {
+    setPeriodStart(''); setPeriodEnd('');
     resetAnalysis(); setTableIndex(0); setFile(null);
     if (!next) return;
     if (next.size > 10 * 1024 * 1024 || !/\.(csv|txt|json|html|htm)$/i.test(next.name)) {
@@ -106,6 +109,11 @@ export function ClientPortal() {
         setMessage(result.valid ? `${result.records} ${result.records === 1 ? 'fila validada' : 'filas validadas'}. Puedes confirmar la importación.` : `${result.error_count} errores. Corrige el archivo o el mapeo y vuelve a validar.`);
       } else {
         if (!valid) return;
+        if (selectedLocal?.trace_period && (periodStart || periodEnd)) {
+          if (!periodStart || !periodEnd || periodEnd < periodStart) throw new Error('Revisa las fechas del período declarado.');
+          form.append('period_start', periodStart);
+          form.append('period_end', periodEnd);
+        }
         requestId.current ||= crypto.randomUUID();
         form.append('request_id', requestId.current);
         const result = await portalRequest<UploadResult>('/portal/import', token, { method: 'POST', body: form });
@@ -146,6 +154,11 @@ export function ClientPortal() {
           <button disabled={!file || !localId || busy} onClick={() => run('analyze')} className="rounded-lg bg-indigo-600 px-5 py-2.5 font-semibold text-white disabled:opacity-50">{busy ? 'Procesando…' : 'Analizar archivo'}</button>
         </section>
         {analysis && <section className="space-y-5 rounded-2xl border bg-white p-5 sm:p-6">
+          {selectedLocal?.trace_period && <fieldset className="flex flex-wrap gap-3 text-sm">
+            <legend>Período completo que declara este archivo (opcional)</legend>
+            <label>Desde<input type="date" className={control} disabled={busy} value={periodStart} onChange={e => { invalidate(); setPeriodStart(e.target.value); }} /></label>
+            <label>Hasta<input type="date" className={control} disabled={busy} value={periodEnd} onChange={e => { invalidate(); setPeriodEnd(e.target.value); }} /></label>
+          </fieldset>}
           <h2 className="text-lg font-bold">2. Revisa el mapeo</h2><p className="text-sm text-slate-500">{analysis.format} · {analysis.row_count} filas. Los campos con * son obligatorios.</p>
           <div className="grid gap-4 sm:grid-cols-2">{FIELDS.map(([key, label, required]) => <label key={key} className="block text-sm font-medium">{label}{required ? ' *' : ''}
             <select className={`${control} mt-2`} disabled={busy} value={mapping[key] || ''} onChange={e => { invalidate(); setMapping({ ...mapping, [key]: e.target.value }); }}>

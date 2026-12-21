@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import pandas as pd
 from openpyxl import Workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Alignment
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -24,6 +25,7 @@ from services.sales_gap_service import (
     normalize_sales_date,
 )
 from services.sales_query_service import fetch_sales_rows_keyset
+from services import cube_diagnostics
 from services.sales_cube_query_service import fetch_sales_cube_daily_aggregates
 
 class ExportService:
@@ -626,7 +628,8 @@ class ExportService:
         custom_filters: Optional[Dict[str, Any]] = None,
     ) -> io.BytesIO:
         # Same logic as get_sales_cube in main.py but exporting
-        stores_query = self.supabase.table("locales").select("id, nombre")
+        diagnose = mall_id and cube_diagnostics.enabled(agrupacion)
+        stores_query = self.supabase.table("locales").select(cube_diagnostics.store_columns(diagnose))
         if mall_id:
             stores_query = stores_query.eq("mall_id", mall_id)
         if local_id:
@@ -672,22 +675,30 @@ class ExportService:
         ws['A2'] = f"Agrupación: {agrupacion} | Métrica: {metrica}"
         ws['A1'].font = Font(size=14, bold=True)
         
-        if not sales:
+        if not sales and not diagnose:
             ws['A4'] = "No data found"
         else:
-            df = pd.DataFrame(sales)
-            df['local_id'] = df['local_id'].astype(str)
-            df['local_nombre'] = df['local_id'].map(store_map).fillna(df['local_id'])
-            cube = self.local_custom_fields_service.build_cube_response(
-                sales_df=df,
-                grouping=agrupacion.upper(),
-                metric=metrica,
-                start_date=fecha_inicio,
-                end_date=fecha_fin,
-                snapshot=snapshot,
-                custom_dimension_key=custom_dimension_key,
-            )
+            if diagnose:
+                cube = cube_diagnostics.daily_cube(
+                    self.supabase, self.local_custom_fields_service, mall_id, stores, local_ids,
+                    sales, snapshot, custom_dimension_key, metrica, fecha_inicio, fecha_fin,
+                )
+            else:
+                df = pd.DataFrame(sales)
+                df['local_id'] = df['local_id'].astype(str)
+                df['local_nombre'] = df['local_id'].map(store_map).fillna(df['local_id'])
+                cube = self.local_custom_fields_service.build_cube_response(
+                    sales_df=df,
+                    grouping=agrupacion.upper(),
+                    metric=metrica,
+                    start_date=fecha_inicio,
+                    end_date=fecha_fin,
+                    snapshot=snapshot,
+                    custom_dimension_key=custom_dimension_key,
+                )
 
+            if cube.get("reconciliation"):
+                ws["A3"] = cube["reconciliation"]
             columns = list(cube.get('columns') or [])
             rows = list(cube.get('data') or [])
             grand_totals = dict(cube.get('grand_totals') or {})
@@ -728,6 +739,20 @@ class ExportService:
                 for col_idx, col_name in enumerate(columns, start=1):
                     value = _coerce_excel_value(row.get(col_name))
                     cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                    detail = row.get("diagnostics", {}).get(col_name)
+                    if detail:
+                        code = detail.get("code")
+                        if code:
+                            cell.value = code
+                        indicator = code or detail.get("warning")
+                        if indicator == "DIF":
+                            cell.fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+                        message = cube["legend"].get(indicator)
+                        cell.comment = Comment(" · ".join(filter(None, [
+                            indicator, message, detail.get("note"), detail.get("difference"),
+                            detail.get("channel"), detail.get("at"),
+                            f"Vence {detail['deadline']}" if detail.get("deadline") else None
+                        ])), "MsMall")
                     if col_idx == 1:
                         cell.font = Font(bold=True)
                     else:

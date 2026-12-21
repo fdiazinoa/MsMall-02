@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from services import sales_trace
 from services.client_portal_service import MAX_BYTES, parse_upload, prepare_import
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,10 @@ def create_client_portal_router(*, get_db, authenticate, admin_create, admin_upd
     @router.get('/api/v1/portal/local')
     def my_local(user_id: str = Depends(authenticate)):
         local = assigned_local(db(), user_id)
-        return {key: local[key] for key in ('id', 'nombre', 'codigo_interno', 'mall_id')}
+        result = {key: local[key] for key in ('id', 'nombre', 'codigo_interno', 'mall_id')}
+        if sales_trace.enabled():
+            result['trace_period'] = True
+        return result
 
     @router.get('/api/v1/portal/history')
     def history(user_id: str = Depends(authenticate)):
@@ -130,7 +134,8 @@ def create_client_portal_router(*, get_db, authenticate, admin_create, admin_upd
     @router.post('/api/v1/portal/import')
     async def import_file(request_id: UUID = Form(...), file: UploadFile = File(...),
                           mapping: str = Form(...), options: str = Form('{}'), table_index: int = Form(0),
-                          has_header: bool = Form(True), user_id: str = Depends(authenticate)):
+                          has_header: bool = Form(True), user_id: str = Depends(authenticate),
+                          period_start: str = Form(''), period_end: str = Form('')):
         client = db()
         local = assigned_local(client, user_id)
         local_id = local['id']
@@ -138,7 +143,15 @@ def create_client_portal_router(*, get_db, authenticate, admin_create, admin_upd
         content, config, clean_mapping, clean_options, count, errors = await run_in_threadpool(prepare, parsed, mapping, options, local)
         if errors or not count:
             return {'status': 'invalid', 'records_processed': 0, 'error_count': len(errors), 'errors': errors[:100]}
-        fingerprint = hashlib.sha256(raw + json.dumps([str(local_id), clean_mapping, clean_options, table_index, has_header], sort_keys=True).encode()).hexdigest()
+        trace = sales_trace.period((period_start, period_end))
+        identity = [str(local_id), clean_mapping, clean_options, table_index, has_header]
+        if sales_trace.enabled():
+            if (period_start or period_end) and not trace:
+                raise HTTPException(422, 'El período declarado no es válido.')
+            if trace:
+                identity.append(trace)
+            config['_sales_trace'] = trace
+        fingerprint = hashlib.sha256(raw + json.dumps(identity, sort_keys=True).encode()).hexdigest()
         existing = client.table('client_portal_uploads').select('*').eq('id', str(request_id)).execute().data or []
         if existing:
             previous = existing[0]
@@ -159,7 +172,7 @@ def create_client_portal_router(*, get_db, authenticate, admin_create, admin_upd
             log_upload(local['nombre'], file.filename, 'exito' if result['status'] == 'success' else 'parcial' if count else 'error',
                        f'Portal de clientes: {count} registros procesados.', str(request_id), errors[:100],
                        mall_id=local['mall_id'], local_id=str(local_id), canal='Portal', records_processed=count,
-                       error_count=len(errors), metadata={'source': 'client_portal', 'user_id': user_id})
+                       error_count=len(errors), metadata={'source': 'client_portal', 'user_id': user_id, **trace, **({'response_complete': not errors} if trace else {})})
             client.table('client_portal_uploads').update(result).eq('id', str(request_id)).execute()
             if count and not errors:
                 client.table('client_portal_mappings').upsert({'user_id': user_id, 'local_id': str(local_id),

@@ -1,5 +1,6 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { DeliveryCalendar } from './DeliveryCalendar';
 import { useAuth } from '../context/AuthProvider';
 import { ApiService, type InvuPOSPreview } from '../api';
 // Fix: Import types from '../types' instead of '../api'
@@ -2467,6 +2468,10 @@ export const ImportManager: React.FC<ImportManagerProps> = ({ initialSection = '
                       </div>
                     )}
                   </div>
+                  {import.meta.env.VITE_SALES_CUBE_TRACE === 'true' && editingConfig.id && (
+                    <div key={editingConfig.id}><DeliveryCalendar value={editingConfig.constants?._delivery_calendar}
+                      onChange={value => setEditingConfig({ ...editingConfig, constants: { ...editingConfig.constants, _delivery_calendar: value } })} /></div>
+                  )}
                 </div>
                 <div className="space-y-5">
                   {editingConfig.protocolo !== 'LOCAL' && (

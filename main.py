@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from typing import List, Optional, Dict, Any, Tuple, Set
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Depends, Query, Request, status, Body
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form, Depends, Query, Request, status, Body
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.encoders import jsonable_encoder
 from starlette.concurrency import run_in_threadpool
@@ -94,6 +94,7 @@ from services.connection_monitor_service import (
 from services.date_parsing_service import normalize_sale_date
 from services.dashboard_analytics_service import DashboardAnalyticsService
 from services.mall_comparison_service import MallComparisonService
+from services import sales_trace
 from services.load_log_service import build_load_log_payload, insert_load_log_row
 from services.audit_status_service import load_annual_audit_status
 from services.sales_gap_service import (
@@ -2006,6 +2007,8 @@ def process_file_content(
     mapping = config.get("mapping", {})
     constants = config.get("constants", {})
     period = ftp_sale_period(config)
+    trace = config.get("_sales_trace")
+    observed = set()
     decimal_separator = constants.get("_decimal_separator", ".")
     import_cutoff_date = _parse_import_cutoff_date(config.get("fecha_corte_importacion"))
     tipo_archivo = config.get("tipo_archivo", "CSV").upper()
@@ -2127,6 +2130,10 @@ def process_file_content(
                 no_header_mode = emergency_no_header
                 line_offset = emergency_line_offset
 
+        if trace is not None:
+            trace["records_received"] = len(raw_rows)
+            if not raw_rows and detected_has_header:
+                trace["zero_data_reason"] = "headers_only"
         if not raw_rows:
             return 0, [{
                 "linea": 0,
@@ -2233,6 +2240,8 @@ def process_file_content(
                     errors.append({"linea": line_no, "error": f"Formato de fecha inválido: {raw_date}"})
                     continue
 
+                if trace is not None:
+                    observed.add(normalized_date)
                 if period and not period[0] <= normalized_date <= period[1]:
                     if period_stats is not None:
                         period_stats["outside_period"] = period_stats.get("outside_period", 0) + 1
@@ -2446,6 +2455,10 @@ def process_file_content(
             final_records.append(new_r)
         
         records_to_insert = final_records
+        if trace is not None:
+            trace["received_dates"] = sorted(observed)
+            trace["resolved_local_ids"] = sorted({str(r["local_id"]) for r in final_records})
+            trace["rows_rejected"] = len(errors)
 
         def _dedupe_key(row: Dict[str, Any]) -> Optional[str]:
             local_id = row.get("local_id")
@@ -2567,7 +2580,8 @@ async def root():
 async def ingesta_ventas(
     file: UploadFile = File(...), 
     operator_ctx: Dict[str, Any] = Depends(require_it_or_admin_access),
-    mall_id: str = Depends(get_current_mall)
+    mall_id: str = Depends(get_current_mall),
+    period_start: str = Form(""), period_end: str = Form(""),
 ):
     """
     Endpoint principal para que los locales envíen sus ventas diarias.
@@ -2605,7 +2619,13 @@ async def ingesta_ventas(
             }
         }
         
+        trace = sales_trace.period((period_start, period_end))
+        if sales_trace.enabled():
+            config["_sales_trace"] = trace
         count, errors = process_file_content(content, file.filename, config, batch_id, mall_id)
+        resolved = trace.get("resolved_local_ids", [])
+        if trace:
+            trace["response_complete"] = bool(len(resolved) == 1 and not errors)
         
         estado = "exito" if count > 0 and not errors else "parcial" if count > 0 else "error"
         mensaje = f"Procesado: {count} registros."
@@ -2622,7 +2642,8 @@ async def ingesta_ventas(
             canal="API",
             records_processed=count,
             error_count=len(errors or []),
-            metadata={"source": "direct_ingest_api"},
+            local_id=resolved[0] if len(resolved) == 1 and not errors else None,
+            metadata={"source": "direct_ingest_api", **trace},
         )
         
         return {
@@ -4990,6 +5011,7 @@ async def _execute_manual_endpoint_impl(
                 records_processed=records_processed,
                 error_count=error_count,
                 metadata={
+                    **result.get("sales_trace", {}),
                     "source": "manual_api_webservice_import",
                     "worker_source": result.get("worker_source") or "worker_api_import",
                     "provider": result.get("provider") or api_provider_name(config_data),
@@ -5137,7 +5159,7 @@ async def _execute_manual_endpoint_impl(
                 canal=protocolo,
                 records_processed=0,
                 error_count=1,
-                metadata={"source": execution_source, "connection_error": error_msg},
+                metadata={"source": execution_source, **sales_trace.period(period), "connection_error": error_msg},
             )
             _record_manual_execution(config_data, source=execution_source)
             raise HTTPException(status_code=500, detail=f"Error de conexión remota ({protocolo}): {error_msg}")
@@ -5157,7 +5179,8 @@ async def _execute_manual_endpoint_impl(
                 canal=protocolo,
                 records_processed=0,
                 error_count=len(detalles_errores),
-                metadata={"source": execution_source, "empty_payload": True},
+                metadata={"source": execution_source, **sales_trace.period(period), "empty_payload": True,
+                          **({"zero_data_reason": "empty_file"} if sales_trace.enabled() else {})},
             )
             _record_manual_execution(config_data, source=execution_source)
             renaming_error = None
@@ -5175,7 +5198,9 @@ async def _execute_manual_endpoint_impl(
                 "renaming_error": renaming_error
             })
 
-        period_stats = {}
+        period_stats = sales_trace.period(period)
+        if sales_trace.enabled():
+            config_data = dict(config_data, _sales_trace=period_stats)
         registros_exito, detalles_errores = process_file_content(
             content,
             source_filename,
@@ -5330,7 +5355,7 @@ async def get_sales_cube(request: CubeRequest, mall_id: str = Depends(get_curren
 
         # 1. Fetch Locales (Store Map) - Filtered by Mall
         diagnose = cube_diagnostics.enabled(request.agrupacion)
-        stores_res = supabase.table("locales").select("id, nombre, activo" if diagnose else "id, nombre").eq("mall_id", mall_id).execute()
+        stores_res = supabase.table("locales").select(cube_diagnostics.store_columns(diagnose)).eq("mall_id", mall_id).execute()
         stores = stores_res.data or []
         store_map = {str(s['id']): s['nombre'] for s in stores}
         allowed_local_ids = list(store_map.keys())

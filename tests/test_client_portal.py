@@ -436,3 +436,19 @@ def test_legacy_account_with_no_mall_evidence_is_not_shown_globally(mall_admin):
     for mall in (MALL, other_mall):
         assert orphan not in {row['id'] for row in client.get('/api/v1/admin/portal/clients', params={'mall_id': mall}).json()}
     assert client.post('/api/v1/admin/portal/grants', json={'user_id': orphan, 'local_id': LOCAL}).status_code == 403
+
+
+def test_declared_period_traced_and_bound_to_request(portal, monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    client, db = portal
+    req = str(uuid4())
+    def submit(end):
+        return post(client, "import", request_id=req, period_start="2026-11-15", period_end=end)
+    assert submit("2026-11-14").status_code == 422
+    assert submit("2026-11-16").status_code == 200
+    assert submit("2026-11-17").status_code == 409
+    assert len(db.rows["ventas"]) == 1
+    meta = db.rows["logs_carga"][-1]["metadata"]
+    assert meta["requested_start_date"] == "2026-11-15"
+    assert meta["received_dates"] == ["2026-11-16"]
+    assert meta["response_complete"]

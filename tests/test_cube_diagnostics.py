@@ -192,3 +192,43 @@ def test_reconciliation_excel(monkeypatch):
     assert ws["B5"].value == ws["C7"].value == 12
     assert "declarados 2" in ws["B5"].comment.text
     assert ws["B6"].value == "DIF" and "Cubo" in ws["B6"].comment.text
+
+
+def test_integrity_weeks_cross_year_and_include_last_day(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_RECONCILIATION", "true")
+    db = database({})
+    spans = []
+
+    def query(name, args):
+        assert name == "sales_cube_integrity"
+        spans.append((args["p_start"], args["p_end"]))
+        response = MagicMock()
+        response.execute.return_value.data = [
+            dict(local_id="a", day=args["p_end"], stored=[1, 5, 0, 5])
+        ]
+        return response
+
+    db.rpc.side_effect = query
+    result = cube(db, [], end="2027-01-01")
+    assert spans == [
+        ("2026-12-01", "2026-12-07"), ("2026-12-08", "2026-12-14"),
+        ("2026-12-15", "2026-12-21"), ("2026-12-22", "2026-12-28"),
+        ("2026-12-29", "2027-01-01"),
+    ]
+    assert {k for k, v in result["data"][0]["diagnostics"].items() if v["code"] == "DIF"} == {
+        "07/12", "14/12", "21/12", "28/12", "01/01"
+    }
+
+
+def test_integrity_failing_week_never_compares_partial_totals(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_RECONCILIATION", "true")
+    db = database({})
+    db.rpc.return_value.execute.side_effect = [
+        MagicMock(data=[dict(local_id="a", day=DAY, stored=[1, 5, 0, 5])]),
+        RuntimeError("statement timeout"),
+    ]
+    result = cube(db, [dict(local_id="a", fecha="2026-12-08", total_neto=10)], end="2026-12-08")
+    assert db.rpc.call_count == 2 and "no disponible" in result["reconciliation"]
+    assert result["data"][0]["diagnostics"]["01/12"]["code"] == "SH"
+    assert "08/12" not in result["data"][0]["diagnostics"]
+    assert result["grand_totals"]["TOTAL_FILA"] == 10

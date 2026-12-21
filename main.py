@@ -5435,11 +5435,12 @@ async def get_sales_cube(request: CubeRequest, mall_id: str = Depends(get_curren
         sales_data = [_normalize_cube_totals_row(dict(row)) for row in sales_rows]
         
         if diagnose:
-            return cube_diagnostics.daily_cube(
+            daily = cube_diagnostics.daily_cube(
                 supabase, custom_fields_service, mall_id, stores, allowed_local_ids,
                 sales_data, snapshot, request.custom_dimension_key, request.metrica,
                 request.fecha_inicio, request.fecha_fin,
             )
+            return cube_diagnostics.display_cube(daily)
         if not sales_data:
             # Return empty structure if no sales found
             return {"columns": ["local_nombre", "TOTAL_FILA"], "data": [], "grand_totals": {}}

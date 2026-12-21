@@ -88,7 +88,7 @@ def test_excel(monkeypatch):
     ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
         DAY, DAY, "dia", "total_neto", "mall"))).active
     assert ws["B5"].value == ws["C7"].value == 12
-    assert ws["B6"].value == "SH" and ws["B6"].comment
+    assert ws["B6"].value is None and ws["B6"].comment is None
 
 
 def test_trace_calendar_and_evidence_precedence(monkeypatch):
@@ -190,8 +190,10 @@ def test_reconciliation_excel(monkeypatch):
     ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
         DAY, DAY, "dia", "total_neto", "mall"))).active
     assert ws["B5"].value == ws["C7"].value == 12
-    assert "declarados 2" in ws["B5"].comment.text
-    assert ws["B6"].value == "DIF" and "Cubo" in ws["B6"].comment.text
+    assert ws["A3"].value is None
+    assert ws["B5"].comment is None and ws["B5"].fill.patternType is None
+    assert ws["B6"].value is None and ws["B6"].comment is None
+    db.rpc.assert_called_once()
 
 
 def test_integrity_weeks_cross_year_and_include_last_day(monkeypatch):
@@ -232,3 +234,41 @@ def test_integrity_failing_week_never_compares_partial_totals(monkeypatch):
     assert result["data"][0]["diagnostics"]["01/12"]["code"] == "SH"
     assert "08/12" not in result["data"][0]["diagnostics"]
     assert result["grand_totals"]["TOTAL_FILA"] == 10
+
+
+def test_six_causes_only_in_cube_and_excel(monkeypatch):
+    for flag in ("DIAGNOSTICS", "TRACE", "RECONCILIATION"):
+        monkeypatch.setenv("SALES_CUBE_" + flag, "true")
+    visible = ["ASD", "SC", "SD", "EC", "FE", "FD"]
+    hidden = ["SH", "PE", "SA", "DUP", "DIF"]
+    events = {("a", f"2026-12-{i:02d}"): {"code": code}
+              for i, code in enumerate(visible + hidden[:-1], 1)}
+    monkeypatch.setattr(diag, "load_events", lambda *args: events)
+    db = database({"locales": STORES[:2]})
+    db.rpc.return_value.execute.return_value.data = [
+        dict(local_id="a", day=f"2026-12-{i:02d}", stored=[1, 1, 0, 1])
+        for i in (1, 11, 12)
+    ]
+    sales = [dict(local_id="a", fecha="2026-12-12", total_neto=0, total_bruto=0, total_impuestos=0)]
+    internal = cube(db, sales, end="2026-12-12")
+    view = diag.display_cube(internal)
+    assert list(view["legend"]) == visible
+    assert "reconciliation" not in view
+    row = view["data"][0]
+    assert internal["data"][0]["diagnostics"]["01/12"]["warning"] == "DIF"
+    assert [row["diagnostics"][f"{i:02d}/12"] for i in range(1, 7)] == [{"code": c} for c in visible]
+    assert all(row[f"{i:02d}/12"] is None for i in range(7, 12))
+    assert row["12/12"] == 0 and set(row["diagnostics"]["12/12"]) == {"note"}
+    assert view["grand_totals"] == internal["grand_totals"]
+    service = ExportService(db)
+    monkeypatch.setattr(service.local_custom_fields_service, "build_snapshot", lambda *a, **kw: SNAP)
+    monkeypatch.setattr("services.export_service.fetch_sales_cube_daily_aggregates", lambda *a, **kw: sales)
+    ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
+        DAY, "2026-12-12", "dia", "total_neto", "mall"))).active
+    for i, code in enumerate(visible, 2):
+        cell = ws.cell(5, i)
+        assert cell.value == code and view["legend"][code] in cell.comment.text
+        assert "DIF" not in cell.comment.text
+    for i in range(8, 13):
+        assert ws.cell(5, i).value is None and ws.cell(5, i).comment is None
+    assert ws["M5"].value == 0 and "DIF" not in ws["M5"].comment.text

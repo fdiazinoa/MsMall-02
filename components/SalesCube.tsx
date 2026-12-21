@@ -1,5 +1,5 @@
 import { CubeClientPicker } from './CubeClientPicker';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthProvider';
 import { ApiService, LocalCustomFieldDefinition } from '../api';
@@ -80,6 +80,51 @@ export const SalesCube: React.FC = () => {
     const { format } = useFormatCurrency();
     const [loading, setLoading] = useState(false);
     const [cubeData, setCubeData] = useState<any>(null);
+    const matrixRef = useRef<HTMLDivElement>(null);
+
+    useLayoutEffect(() => {
+        const viewport = matrixRef.current;
+        const table: HTMLTableElement | null = viewport?.querySelector('table') ?? null;
+        const headers = table?.tHead?.rows[0]?.cells;
+        if (!viewport || !table || !headers?.length) return;
+
+        // Snap to full dates. At the far right the browser can stop between
+        // columns, leaving a misleading suffix of an amount beside LOCAL.
+        let clipped: number | undefined;
+        const setClipped = (next?: number) => {
+            if (next === clipped) return;
+            for (const row of Array.from(table.rows)) {
+                if (clipped !== undefined && row.cells[clipped]) row.cells[clipped].style.visibility = '';
+                if (next !== undefined && row.cells[next]) row.cells[next].style.visibility = 'hidden';
+            }
+            clipped = next;
+        };
+        const align = () => {
+            const edge = headers[0].getBoundingClientRect().right;
+            let next: number | undefined;
+            for (let i = 1; i < headers.length; i++) {
+                const bounds = headers[i].getBoundingClientRect();
+                if (bounds.right <= edge + 1) continue;
+                if (bounds.left < edge - 1) next = i;
+                break;
+            }
+            setClipped(next);
+        };
+        const resize = new ResizeObserver(() => {
+            viewport.style.scrollPaddingLeft = `${headers[0].getBoundingClientRect().width}px`;
+            align();
+        });
+        resize.observe(viewport);
+        resize.observe(headers[0]);
+        resize.observe(table);
+        viewport.addEventListener('scroll', align, { passive: true });
+        return () => {
+            resize.disconnect();
+            viewport.removeEventListener('scroll', align);
+            setClipped();
+        };
+    }, [cubeData]);
+
     const [isExporting, setIsExporting] = useState(false);
     const [dates, setDates] = useState<DateRange>(() => {
         const now = new Date();
@@ -462,14 +507,14 @@ export const SalesCube: React.FC = () => {
                             ))}
                         </div>
                     )}
-                    <div className="flex-1 overflow-auto relative">
+                    <div ref={matrixRef} className="flex-1 overflow-auto relative snap-x snap-mandatory">
                         <table className="w-full text-left border-collapse">
                             <thead className="bg-slate-50 sticky top-0 z-20 shadow-sm">
                                 <tr>
                                     {cubeData.columns.map((col: string, idx: number) => (
                                         <th
                                             key={idx}
-                                            className={`p-4 text-xs font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 whitespace-nowrap ${idx === 0 ? 'sticky left-0 bg-slate-50 z-30 border-r' : 'text-right'}`}
+                                            className={`p-4 text-xs font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 whitespace-nowrap ${idx === 0 ? 'sticky left-0 bg-slate-50 z-30 border-r' : 'text-right snap-start'}`}
                                         >
                                             {idx === 0 ? (cubeData.row_label || 'Local') : col.replace('TOTAL_FILA', 'Total')}
                                         </th>
@@ -494,8 +539,8 @@ export const SalesCube: React.FC = () => {
                                             return (
                                                 <td
                                                     key={cIdx}
-                                                    className={`p-4 text-sm whitespace-nowrap border-b border-slate-50
-                                                        ${isSticky ? `sticky left-0 ${row.row_type === 'group' ? 'bg-slate-50' : 'bg-white'} font-bold text-slate-700 z-10 border-r border-slate-100` : 'text-right'}
+                                                    className={`p-4 text-sm border-b border-slate-50
+                                                        ${isSticky ? `sticky left-0 max-w-[40vw] whitespace-normal break-words ${row.row_type === 'group' ? 'bg-slate-50' : 'bg-white'} font-bold text-slate-700 z-10 border-r border-slate-100` : 'text-right whitespace-nowrap'}
                                                         ${isTotal ? 'bg-slate-50 font-bold text-indigo-700' : ''}
                                                     `}
                                                 >

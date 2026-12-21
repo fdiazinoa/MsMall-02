@@ -697,6 +697,8 @@ class ExportService:
                     custom_dimension_key=custom_dimension_key,
                 )
 
+            if cube.get("reconciliation"):
+                ws["A3"] = cube["reconciliation"]
             columns = list(cube.get('columns') or [])
             rows = list(cube.get('data') or [])
             grand_totals = dict(cube.get('grand_totals') or {})
@@ -742,9 +744,13 @@ class ExportService:
                         code = detail.get("code")
                         if code:
                             cell.value = code
-                        message = cube["legend"].get(code) or detail.get("note")
+                        indicator = code or detail.get("warning")
+                        if indicator == "DIF":
+                            cell.fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+                        message = cube["legend"].get(indicator)
                         cell.comment = Comment(" · ".join(filter(None, [
-                            message, detail.get("channel"), detail.get("at"),
+                            indicator, message, detail.get("note"), detail.get("difference"),
+                            detail.get("channel"), detail.get("at"),
                             f"Vence {detail['deadline']}" if detail.get("deadline") else None
                         ])), "MsMall")
                     if col_idx == 1:

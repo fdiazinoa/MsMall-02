@@ -127,3 +127,68 @@ def test_portal_error_requires_matching_evidence_and_clears_after_sale(monkeypat
     assert details["02/12"]["code"] == "SH"
     sales = [dict(local_id="a", fecha=DAY, total_neto=10)]
     assert "01/12" not in cube(db, sales)["data"][0]["diagnostics"]
+
+
+def test_reconciliation_off_and_unavailable(monkeypatch):
+    db = database({})
+    monkeypatch.delenv("SALES_CUBE_RECONCILIATION", raising=False)
+    assert "DIF" not in cube(db, [])["legend"]
+    db.rpc.assert_not_called()
+    monkeypatch.setenv("SALES_CUBE_RECONCILIATION", "true")
+    db.rpc.side_effect = RuntimeError("offline")
+    result = cube(db, [])
+    assert "no disponible" in result["reconciliation"]
+    assert result["data"][0]["diagnostics"]["01/12"]["code"] == "SH"
+
+
+@pytest.mark.parametrize("index,field", enumerate(["registros", "bruto", "impuestos", "neto"]))
+def test_reconciliation_compact_aggregate(monkeypatch, index, field):
+    monkeypatch.setenv("SALES_CUBE_RECONCILIATION", "true")
+    db = database({})
+    stored = [2, 10, 2, 12]
+    db.rpc.return_value.execute.return_value.data = [dict(local_id="a", day=DAY, stored=stored)]
+    sales = [dict(local_id="a", fecha=DAY, transacciones=2, total_bruto=10, total_impuestos=2, total_neto=12)]
+    assert "01/12" not in cube(db, sales)["data"][0]["diagnostics"]
+    stored[index] += 1 if index == 0 else .01
+    result = cube(db, sales)
+    detail = result["data"][0]["diagnostics"]["01/12"]
+    assert detail["warning"] == "DIF" and field in detail["difference"]
+    assert result["grand_totals"]["TOTAL_FILA"] == 12
+    assert db.rpc.call_args.args[1]["p_locals"] == ["a", "b"]
+
+
+def test_reconciliation_missing_and_compensated(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_RECONCILIATION", "true")
+    rows = [dict(local_id="a", fecha=DAY, total_neto=n) for n in [25, -25]]
+    db = database({"ventas": rows})
+    zero = [2, 0, 0, 0]
+    db.rpc.return_value.execute.return_value.data = [
+        dict(local_id="a", day=DAY, stored=zero, received=zero, promoted=zero, differences=2),
+        dict(local_id="b", day=DAY, stored=None, received=[1, 50, 1, 51], promoted=[0]*4, differences=1),
+    ]
+    a, b = cube(db, rows)["data"]
+    detail = a["diagnostics"]["01/12"]
+    assert detail["warning"] == "DIF" and "compensados" in detail["note"]
+    assert a["01/12"] == 0 and "2 documento" in detail["difference"]
+    assert b["diagnostics"]["01/12"]["code"] == "DIF"
+    assert "-51.00" in b["diagnostics"]["01/12"]["note"]
+
+
+def test_reconciliation_excel(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_DIAGNOSTICS", "true")
+    monkeypatch.setenv("SALES_CUBE_RECONCILIATION", "true")
+    db = database({"locales": STORES[:2]})
+    db.rpc.return_value.execute.return_value.data = [
+        dict(local_id="a", day=DAY, stored=[1, 10, 2, 12], row_mismatches=[[2, 1]]),
+        dict(local_id="b", day=DAY, stored=[1, 15, 0, 15]),
+    ]
+    service = ExportService(db)
+    monkeypatch.setattr(service.local_custom_fields_service, "build_snapshot", lambda *a, **kw: SNAP)
+    monkeypatch.setattr("services.export_service.fetch_sales_rows_keyset", lambda *a, **kw: [
+        dict(local_id="a", fecha=DAY, total_neto=12, total_bruto=10, total_impuestos=2)
+    ])
+    ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
+        DAY, DAY, "dia", "total_neto", "mall"))).active
+    assert ws["B5"].value == ws["C7"].value == 12
+    assert "declarados 2" in ws["B5"].comment.text
+    assert ws["B6"].value == "DIF" and "Cubo" in ws["B6"].comment.text

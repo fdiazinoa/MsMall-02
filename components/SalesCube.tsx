@@ -11,7 +11,7 @@ import { useFormatCurrency } from '../hooks/useFormatCurrency';
 
 const diagnosticStyle = (code: string) => {
     if (code === 'SH') return 'bg-slate-100 text-slate-600';
-    if (code === 'EC' || code === 'SC' || code === 'SA') return 'bg-red-50 text-red-700';
+    if (code === 'DIF' || code === 'EC' || code === 'SC' || code === 'SA') return 'bg-red-50 text-red-700';
     return 'bg-amber-50 text-amber-800';
 };
 
@@ -421,6 +421,7 @@ export const SalesCube: React.FC = () => {
                             {Object.entries(cubeData.legend as Record<string, string>).map(([code, label]) => (
                                 <span key={code}><b className={`rounded px-1.5 py-0.5 ${diagnosticStyle(code)}`}>{code}</b> {label}</span>
                             ))}
+                            {cubeData.reconciliation && <span>{cubeData.reconciliation}</span>}
                             <span>ⓘ Consulta el detalle del saldo cero</span>
                         </div>
                     )}
@@ -445,8 +446,9 @@ export const SalesCube: React.FC = () => {
                                             const val = row[col];
                                             const detail = row.diagnostics?.[col];
                                             const code = detail?.code;
+                                            const indicator = code || detail?.warning;
                                             const explanation = detail && [
-                                                col, code ? cubeData.legend[code] : detail.note,
+                                                col, indicator, indicator && cubeData.legend[indicator], detail.note, detail.difference,
                                                 detail.channel, detail.deadline && `Vence ${new Date(detail.deadline).toLocaleString()}`, detail.at && new Date(detail.at).toLocaleString()
                                             ].filter(Boolean).join(' · ');
                                             const isZero = !cubeData.legend && !val;
@@ -463,8 +465,8 @@ export const SalesCube: React.FC = () => {
                                                 >
                                                     {isSticky ? val : detail ? (
                                                         <span title={explanation} aria-label={explanation} tabIndex={0}
-                                                            className={`cursor-help rounded px-2 py-1 font-semibold ${code ? diagnosticStyle(code) : 'text-slate-700'}`}>
-                                                            {code || `${formatValue(val)} ⓘ`}
+                                                            className={`cursor-help rounded px-2 py-1 font-semibold ${indicator ? diagnosticStyle(indicator) : 'text-slate-700'}`}>
+                                                            {code || `${formatValue(val)} ${detail.warning || 'ⓘ'}`}
                                                         </span>
                                                     ) : (
                                                         <span className={isZero ? 'text-slate-300 font-light' : row.row_type === 'group' ? 'text-slate-800 font-bold' : 'text-slate-600 font-medium'}>

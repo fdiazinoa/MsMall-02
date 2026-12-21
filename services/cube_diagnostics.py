@@ -3,7 +3,7 @@ import logging
 import os
 from collections import Counter
 from datetime import date, datetime, timezone
-from services import sales_trace
+from services import sales_reconciliation, sales_trace
 
 import pandas as pd
 
@@ -205,6 +205,19 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
     by_name = {name: i for i, name in display.items()}
     trace = sales_trace.enabled()
     cube["legend"] = {**LEGEND, **TRACE_LEGEND} if trace else LEGEND
+    alerts = {}
+    if sales_reconciliation.enabled():
+        result = sales_reconciliation.inspect_days(db, mall, included, start, end, sales)
+        if result is None:
+            cube["reconciliation"] = "Conciliación no disponible. Importes sin verificar."
+        else:
+            alerts, comparable = result
+            cube["legend"] = {**cube["legend"], "DIF": "Diferencia financiera o de registros"}
+            cube["reconciliation"] = (
+                "Se compararon las ventas guardadas con el cubo. "
+                f"MsExportador permitió comparar lo recibido con lo guardado en {comparable} "
+                "combinaciones de local y día. El emisor no declara importes diarios."
+            )
     now = datetime.now(timezone.utc)
     calendars = {str(s["id"]): sales_trace.calendar_entries(s.get("calendar")) for s in stores}
     zeros = {}
@@ -216,7 +229,9 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
         diagnostics = row["diagnostics"] = {}
         for day, label in days.items():
             key = local, day
-            if key not in present:
+            if key in alerts and key not in present:
+                diagnostics[label] = {"code": "DIF", "note": alerts[key]}
+            elif key not in present:
                 detail = (events or {}).get(key)
                 if trace and events is not None and not detail:
                     detail = sales_trace.deadline_status(calendars.get(local, {}).get(day), now)
@@ -225,6 +240,9 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
                 zeros[key] = diagnostics[label] = {
                     "note": "Saldo registrado en cero. Declaración de origen sin verificar."
                 }
+            if key in alerts and key in present:
+                detail = diagnostics.setdefault(label, {})
+                detail.update(warning="DIF", difference=alerts[key])
     for key, note in zero_notes(db, mall, {k: present[k] for k in zeros}, metric).items():
         zeros[key]["note"] = note
     return cube

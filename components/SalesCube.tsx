@@ -24,7 +24,7 @@ function DiagnosticValue({ value, explanation, code }: { value: string; explanat
         setPosition({
             width,
             left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
-            ...(rect.top > 140 ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
+            ...(rect.top > window.innerHeight - rect.bottom ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
         });
     };
     useEffect(() => {

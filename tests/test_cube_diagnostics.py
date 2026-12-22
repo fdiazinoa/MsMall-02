@@ -345,3 +345,43 @@ def test_event_pages_bound_history_and_break_timestamp_ties():
     assert "id.lt.1)" in query.or_.call_args_list[1].args[0]
     assert query.gte.call_args_list[0].args == query.lt.call_args_list[-1].args
     query.range.assert_not_called()
+
+
+def test_history_only_fills_unexplained_blanks(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    db = database({"logs_carga": [
+        dict(local_id="b", fecha_hora=DAY, requested_start_date=DAY,
+             requested_end_date=DAY, zero_data_reason="headers_only")
+    ]})
+    db.rpc.return_value.execute.return_value.data = {
+        "b": dict(previous_sale="2026-08-27", channel="MsExportador", receipt="2026-08-28")
+    }
+    view = diag.display_cube(cube(db, [dict(local_id="a", fecha=DAY, total_neto=0)]))
+    db.rpc.assert_called_once_with("sales_cube_history", dict(
+        p_mall="mall", p_locals=["b"], p_start=DAY, p_end="2026-12-02"))
+    a, b = view["data"]
+    assert a["01/12"] == 0 and "01/12" in a["diagnostics"]["02/12"]["note"]
+    assert b["diagnostics"]["01/12"]["code"] == "ASD"
+    assert b["02/12"] is None and list(view["legend"]) == list(diag.DISPLAY_CODES)
+    note = b["diagnostics"]["02/12"]["note"]
+    assert "27/08/2026" in note and "28/08/2026" in note and "MsExportador" in note
+
+
+@pytest.mark.parametrize("info,fragment", [
+    (dict(registered="2026-12-07", first_sale="2026-12-06"), "alta en MsMall del 07/12/2026"),
+    (dict(remote="SFTP", first_sale="2026-12-15"), "Primera venta registrada el 15/12/2026"),
+    (dict(web=False, portal=False), "Sin configuración FTP/SFTP"),
+    (dict(range_start="2026-12-02", range_end="2026-12-16"), "del 02/12/2026 al 16/12/2026"),
+    (dict(activity={DAY: dict(updated=392, inserted=0, received=392)}), "392 actualizaciones"),
+    (dict(activity={DAY: dict(updated=0, inserted=0, received=0)}), "cero registros"),
+])
+def test_history_context_is_not_a_diagnosis(info, fragment):
+    assert fragment in diag.cube_evidence.history_note(info, DAY)
+
+
+def test_optional_history_unavailable(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    db = database({})
+    db.rpc.side_effect = RuntimeError("missing migration")
+    view = diag.display_cube(cube(db, []))
+    assert all(r["01/12"] is None and not r["diagnostics"] for r in view["data"])

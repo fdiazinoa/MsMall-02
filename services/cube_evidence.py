@@ -110,3 +110,63 @@ def backup_conflict(event):
     return (event.get("canal") == "FTP" and event.get("source") == "worker_auto_import"
             and str(event.get("exception") or "").strip().startswith(
                 "550 Cannot create a file when that file already exists"))
+
+
+def history_note(info, day):
+    """Facts only. Execution dates and sales dates are independent."""
+    def fmt(value):
+        return date.fromisoformat(value).strftime("%d/%m/%Y")
+
+    parts = []
+    registered = info.get("registered")
+    previous = info.get("previous_sale")
+    first = info.get("first_sale")
+    activity = info.get("activity", {}).get(day)
+    if activity and activity["updated"] and not activity["inserted"]:
+        parts.append(f"MsExportador registró {activity['updated']} actualizaciones ese día, sin ventas nuevas.")
+    elif activity and not activity["received"]:
+        parts.append("MsExportador comunicó cero registros ese día, sin confirmar la fecha comercial.")
+    if registered and day < registered:
+        parts.append(f"Fecha anterior al alta en MsMall del {fmt(registered)}.")
+    if previous:
+        parts.append(f"Última venta antes del período el {fmt(previous)}.")
+    elif first and day < first:
+        parts.append(f"Primera venta registrada el {fmt(first)}.")
+    elif not first:
+        parts.append("Sin historial de ventas hasta el cierre del período.")
+    lo, hi = info.get("range_start"), info.get("range_end")
+    if lo and hi and (day < lo or day > hi):
+        span = f"el {fmt(lo)}" if lo == hi else f"del {fmt(lo)} al {fmt(hi)}"
+        parts.append(f"MsExportador reportó ventas {span} dentro del período consultado.")
+    channel = info.get("channel")
+    remote = info.get("remote")
+    if info.get("receipt") and not activity:
+        via = f" por {channel}" if channel in ("MsExportador", "WebService", "FTP", "SFTP", "API") else ""
+        parts.append(f"Última recepción exitosa{via} el {fmt(info['receipt'])}.")
+    elif not info.get("receipt"):
+        channels = [remote if remote in ("FTP", "SFTP") else None,
+                    "WebService" if info.get("web") else None, "portal" if info.get("portal") else None]
+        configured = ", ".join(filter(None, channels))
+        if configured:
+            parts.append(f"Integración configurada ({configured}).")
+        elif not remote:
+            parts.append("Sin configuración FTP/SFTP, WebService habilitado ni acceso de portal identificado.")
+    return " ".join(parts)
+
+
+def fill_history(db, mall, pending, start, end):
+    """One tenant-scoped lookup, only for blanks without a more specific note."""
+    if not pending:
+        return
+    try:
+        data = db.rpc("sales_cube_history", {
+            "p_mall": mall, "p_locals": sorted({key[0] for key in pending}),
+            "p_start": start, "p_end": end,
+        }).execute().data
+        if not isinstance(data, dict):
+            return
+        for (local, day), detail in pending.items():
+            if data.get(local):
+                detail["context"] = history_note(data[local], day)
+    except Exception:
+        logging.getLogger(__name__).warning("Historial adicional del cubo no disponible para mall %s", mall)

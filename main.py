@@ -113,7 +113,7 @@ from services.sql_backup_schedule_service import SQLBackupScheduleService, SQLBa
 from services.windows_backup_package_service import WindowsBackupPackageRequest, build_windows_package
 from services.import_backup_schedule_service import ImportBackupScheduleService, BackupSchedule
 from services.import_backup_quota_service import ImportBackupQuotaService, BackupPolicy, BackupQuotaError
-from services import cube_diagnostics
+from services import cube_diagnostics, integration_monitor
 from services.sales_cube_query_service import fetch_sales_cube_daily_aggregates
 from services.missing_days_email_service import (
     DEFAULT_CONSOLIDATED_BODY_TEMPLATE,
@@ -3533,6 +3533,35 @@ async def reactivate_local_processing(
     except Exception as e:
         logger.error(f"Error reactivating local {local_id}: {sanitize_sensitive_ops_error(e)}")
         raise HTTPException(status_code=500, detail="No se pudo reactivar el local.")
+
+def _integration_snapshot(mall_id: str, operator_ctx: Dict[str, Any]):
+    _ensure_operator_can_access_mall(operator_ctx, mall_id)
+    try:
+        return integration_monitor.snapshot(supabase, mall_id)
+    except Exception as exc:
+        logger.warning("Integration monitor unavailable for mall %s (%s)", mall_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="No se pudo consultar el monitor de integraciones.") from exc
+
+
+@app.get("/api/v1/integrations/monitor")
+def get_integration_monitor(
+    mall_id: str = Query(...), operator_ctx: Dict[str, Any] = Depends(require_load_logs_read_access)
+):
+    return _integration_snapshot(mall_id, operator_ctx)
+
+
+@app.post("/api/v1/integrations/monitor/excel")
+def export_integration_monitor(
+    rows: List[Dict[str, Any]], mall_id: str = Query(...),
+    operator_ctx: Dict[str, Any] = Depends(require_load_logs_read_access)
+):
+    data = _integration_snapshot(mall_id, operator_ctx)
+    content = integration_monitor.spreadsheet(data, rows)
+    if content is None:
+        raise HTTPException(status_code=409, detail="La selección cambió. Actualiza el monitor antes de exportar.")
+    return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename=integraciones.xlsx"})
+
 
 @app.get("/api/v1/connections/status", response_model=ConnectionStatusResponse)
 async def get_connections_status(

@@ -1,3 +1,4 @@
+import type { IntegrationSnapshot, IntegrationRow } from './types';
 import { createClient } from '@supabase/supabase-js';
 import { SaleReport, IngestionResponse, DateRange, KPIData, User, ImportConfig, SaleDetail, ImportProtocol, FileType, ImportFrequency, RemoteConnection, RoleConfig, ConnectionMonitorStatusResponse, ConnectionMonitorFailuresResponse, ConnectionRetryActionResponse, ConnectionRetryBatchResponse, MissingDaysEmailSettings, MissingDaysSendNowResponse, ResendMessagingStatus, ResendSenderConfigPayload, ResendTestMessageResponse, SecurityApiToken, SecurityExporterWebserviceConfig, SecurityServiceAccount, SecurityTokenAuditLogEntry, SecurityTokenPairReveal, LoadLogEntry, CopilotSettings, CopilotSettingsPayload, CopilotChatMessage, CopilotChatResponse, CopilotEmailSendResponse, CopilotScheduleConfirmResponse, BigDataSummary, BigDataCategory, BigDataRanking, BigDataForecast, BigDataExecutiveSummary, BigDataPhaseOne, BigDataCalendarDayBreakdown, BigDataAnomalyReview, BigDataAnomalyReviewStatus, BigDataAnomalyCauseType, BigDataPhaseTwoDiagnostic, BigDataPhaseThreePrediction, BigDataScenario, BigDataScenarioAction, BigDataScenarioActionStatus, BigDataScenarioInput, BigDataScenarioSimulation, BigDataScenarioStatus, BigDataCalendarEvent, BigDataCalendarEventType, OperationalFinding, OperationsCollection, OperationsCollectionName, MallComparisonResponse } from './types';
 
@@ -2038,6 +2039,24 @@ export const ApiService = {
       },
       "Error limpiando historial de cargas"
     );
+  },
+
+  async getIntegrationMonitor(mallId: string, token: string, signal: AbortSignal) {
+    return fetchJsonWithBaseFallback<IntegrationSnapshot>(
+      `/integrations/monitor?mall_id=${encodeURIComponent(mallId)}`,
+      { method: 'GET', headers: withAuthHeaders(token), signal },
+      'No se pudo consultar el monitor de integraciones.'
+    );
+  },
+
+  async exportIntegrationMonitor(mallId: string, token: string, rows: IntegrationRow[], signal: AbortSignal) {
+    const response = await fetch(`${getApiBaseUrls()[0]}/integrations/monitor/excel?mall_id=${encodeURIComponent(mallId)}`, {
+      method: 'POST', headers: withAuthHeaders(token, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(rows), signal,
+    });
+    if (!response.ok) throw new Error(await parseErrorDetail(response, 'No se pudo exportar el monitor.'));
+    if (!response.headers.get('Content-Type')?.includes('spreadsheetml')) throw new Error('Respuesta de Excel inválida.');
+    return response.blob();
   },
 
   // --- CONNECTION MONITOR / RETRY (PR-5) ---

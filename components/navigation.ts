@@ -27,6 +27,7 @@ export const navigationItems: { id: AppTab; label: string; module: NavigationMod
   { id: 'cube', label: 'Cubo de Ventas', module: 'general', allowed: staffed('cube') },
   { id: 'comparisons', label: 'Comparativa Malls', module: 'general', allowed: reporting('comparisons') },
   { id: 'reports', label: 'Auditoría Ventas', module: 'general', allowed: reporting('sales_reports') },
+  { id: 'integrations', label: 'Monitor de Integraciones', module: 'audit', allowed: reporting('monitor') },
   { id: 'monitor', label: 'Monitor de Cargas', module: 'audit', allowed: a => staff(a) || a.canAccess('monitor') || a.canAccess('imports') },
   { id: 'stores', label: 'Mantenimiento de Locales', module: 'admin', allowed: staffed('stores') },
   { id: 'store-catalogs', label: 'Catálogos Locales', module: 'admin', allowed: staffed('stores') },

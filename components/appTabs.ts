@@ -14,6 +14,7 @@ export type AppTab =
   | 'auto-import'
   | 'erp-webservice'
   | 'monitor'
+  | 'integrations'
   | 'insights'
   | 'financial'
   | 'cube'

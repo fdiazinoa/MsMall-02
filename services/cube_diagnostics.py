@@ -260,6 +260,7 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
             )
     now = datetime.now(timezone.utc)
     calendars = {str(s["id"]): sales_trace.calendar_entries(s.get("calendar")) for s in stores}
+    pending = {}
     zeros = {}
     for row in cube["data"]:
         if row.get("row_type") == "group":
@@ -288,6 +289,8 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
                         if not note and last_sale:
                             note = f"La última venta anterior en el período consultado fue el {last_sale}."
                     detail = dict(detail, context=note)
+                    if trace and not note:
+                        pending[key] = detail
                 diagnostics[label] = detail
             elif row[label] == 0:
                 zeros[key] = diagnostics[label] = {
@@ -298,6 +301,7 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
             if key in alerts and key in present:
                 detail = diagnostics.setdefault(label, {})
                 detail.update(warning="DIF", difference=alerts[key])
+    cube_evidence.fill_history(db, mall, pending, start, end)
     for key, note in zero_notes(db, mall, {k: present[k] for k in zeros}, metric).items():
         zeros[key]["note"] = note
     return cube

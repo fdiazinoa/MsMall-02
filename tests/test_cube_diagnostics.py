@@ -17,7 +17,7 @@ SNAP = LocalCustomFieldSnapshot([], {"zone": {"label": "Zona"}}, {})
 def database(tables):
     def table(name):
         query = MagicMock()
-        for method in ("select", "eq", "in_", "order", "range", "or_"):
+        for method in ("select", "eq", "in_", "order", "range", "or_", "limit", "gte", "lt", "lte"):
             getattr(query, method).return_value = query
         query.execute.return_value.data = tables.get(name, [])
         return query
@@ -327,3 +327,21 @@ def test_previous_sale_is_only_context_for_blank(monkeypatch):
     a, b = view["data"]
     assert a["02/12"] is None and "01/12" in a["diagnostics"]["02/12"]["note"]
     assert "02/12" not in b["diagnostics"]
+
+
+def test_event_pages_bound_history_and_break_timestamp_ties():
+    db = database({})
+    query = db.table("logs_carga")
+    db.table.side_effect = None
+    db.table.return_value = query
+    stamp = "2026-12-22T00:00:00+00:00"
+    first = {"fecha_hora": "2026-12-01T00:00:00+00:00", "id": "old"}
+    tied = [{"fecha_hora": stamp, "id": str(i)} for i in range(500, -1, -1)]
+    query.execute.side_effect = [MagicMock(data=rows) for rows in (
+        [first], tied[:1], tied[:500], tied[500:], [first]
+    )]
+    pages = list(diag._event_pages(db, "mall", {"a"}, "fecha_hora", "estado.eq.error"))
+    assert pages == [tied[:500], tied[500:], [first]]
+    assert "id.lt.1)" in query.or_.call_args_list[1].args[0]
+    assert query.gte.call_args_list[0].args == query.lt.call_args_list[-1].args
+    query.range.assert_not_called()

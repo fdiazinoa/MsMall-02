@@ -2,7 +2,7 @@
 import logging
 import os
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from services import cube_evidence, sales_reconciliation, sales_trace
 
 import pandas as pd
@@ -72,6 +72,41 @@ def classify(event):
     return day, code
 
 
+def _event_pages(db, mall, ids, projection, filters):
+    # Bound scans on (mall_id, fecha_hora) even on the last, sparse page.
+    # Cover the full execution history: uploads may arrive outside the sales period.
+    def edge(desc):
+        rows = (db.table("logs_carga").select("fecha_hora").eq("mall_id", mall)
+                .order("fecha_hora", desc=desc, nullsfirst=False).limit(1).execute().data)
+        return datetime.fromisoformat(rows[0]["fecha_hora"].replace("Z", "+00:00")) if rows else None
+
+    first = edge(False)
+    if first is None:
+        return
+    stop = edge(True) + timedelta(microseconds=1)
+    while stop > first:
+        lower = stop - timedelta(days=14)
+        cursor = None
+        while True:
+            query = (db.table("logs_carga").select("id," + projection).eq("mall_id", mall)
+                     .gte("fecha_hora", lower.isoformat()).lt("fecha_hora", stop.isoformat()))
+            if len(ids) <= 60:
+                query = query.in_("local_id", sorted(ids))
+            condition = filters
+            if cursor:
+                stamp, uid = cursor
+                condition = (f'and(or({filters}),or(fecha_hora.lt."{stamp}",'
+                             f'and(fecha_hora.eq."{stamp}",id.lt.{uid})))')
+                query = query.lte("fecha_hora", stamp)
+            rows = (query.or_(condition).order("fecha_hora", desc=True).order("id", desc=True)
+                    .limit(500).execute().data or [])
+            yield rows
+            if len(rows) < 500:
+                break
+            cursor = rows[-1]["fecha_hora"], rows[-1]["id"]
+        stop = lower
+
+
 def load_events(db, mall, ids, start, end, context=None):
     fields = ("exception", "post_process_action", "requested_start_date", "requested_end_date", "date_min", "date_max",
               "probe", "reason", "zero_data_reason", "connection_error", "records_received",
@@ -99,18 +134,8 @@ def load_events(db, mall, ids, start, end, context=None):
             zone, window = cube_evidence.execution_window(db, mall, start, end)
             filters += window + cube_evidence.history_filters(mall, ids, start, end)
         events = []
-        offset = 0
-        while True:
-            query = (db.table("logs_carga").select(projection).eq("mall_id", mall)
-                     .or_(filters))
-            if len(ids) <= 60:
-                query = query.in_("local_id", sorted(ids))
-            rows = (query.order("fecha_hora", desc=True).order("id", desc=True)
-                    .range(offset, offset + 499).execute().data or [])
+        for rows in _event_pages(db, mall, ids, projection, filters):
             events.extend(e for e in rows if str(e["local_id"]) in ids and not e.get("probe"))
-            if len(rows) < 500:
-                break
-            offset += len(rows)
         if context is not None:
             context.update(cube_evidence.activity(events, zone, start, end))
         for event in sales_trace.joined_batches(events) if trace else events:

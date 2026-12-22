@@ -3,7 +3,7 @@ import logging
 import os
 from collections import Counter
 from datetime import date, datetime, timezone
-from services import sales_reconciliation, sales_trace
+from services import cube_evidence, sales_reconciliation, sales_trace
 
 import pandas as pd
 
@@ -72,15 +72,15 @@ def classify(event):
     return day, code
 
 
-def load_events(db, mall, ids, start, end):
-    fields = ("requested_start_date", "requested_end_date", "date_min", "date_max",
+def load_events(db, mall, ids, start, end, context=None):
+    fields = ("exception", "post_process_action", "requested_start_date", "requested_end_date", "date_min", "date_max",
               "probe", "reason", "zero_data_reason", "connection_error", "records_received",
               "processing_error_count", "duplicate_skipped")
     trace = sales_trace.enabled()
     if trace:
         fields += ("source", "insertion_error_dates", "received_dates", "response_complete", "failed_dates", "outside_period",
                    "rows_rejected", "part_valid", "chunk_total", "chunk_index", "batch_row_count")
-    projection = "local_id,canal,fecha_hora,records_processed,error_count,batch_id,estado," + ",".join(
+    projection = "local_id,archivo,canal,fecha_hora,records_processed,error_count,batch_id,estado," + ",".join(
         f"{field}:metadata->{field}" for field in fields
     )
     latest = {}
@@ -94,6 +94,10 @@ def load_events(db, mall, ids, start, end):
         if trace:
             filters += f",and(metadata->>source.eq.client_portal,metadata->>date_min.lte.{end},metadata->>date_max.gte.{start})"
             filters += f",and(metadata->>requested_start_date.lte.{end},metadata->>requested_end_date.gte.{start})"
+        zone = None
+        if trace and context is not None:
+            zone, window = cube_evidence.execution_window(db, mall, start, end)
+            filters += window + cube_evidence.history_filters(mall, ids, start, end)
         events = []
         offset = 0
         while True:
@@ -107,9 +111,15 @@ def load_events(db, mall, ids, start, end):
             if len(rows) < 500:
                 break
             offset += len(rows)
+        if context is not None:
+            context.update(cube_evidence.activity(events, zone, start, end))
         for event in sales_trace.joined_batches(events) if trace else events:
-            if event.get("reason") == "no_new_file":
+            if (event.get("reason") == "no_new_file" or event.get("post_process_action")
+                    or cube_evidence.backup_conflict(event)):
                 continue
+            named = cube_evidence.filename_day(mall, event) if trace else None
+            if named:
+                event = dict(event, requested_start_date=named, requested_end_date=named)
             result = classify(event)
             statuses = dict(sales_trace.missing_days(event, start, end)) if trace else {}
             if result and start <= result[0] <= end:
@@ -124,9 +134,10 @@ def load_events(db, mall, ids, start, end):
                     if start <= day <= end:
                         statuses[day] = "EC"
             for day, code in statuses.items():
-                latest.setdefault((str(event["local_id"]), day), {
-                    "code": code, "channel": event.get("canal"), "at": event["fecha_hora"],
-                })
+                detail = {"code": code, "channel": event.get("canal"), "at": event["fecha_hora"]}
+                if named and code in ("ASD", "EC"):
+                    detail["note"] = f"Fecha identificada por el archivo {event['archivo']}."
+                latest.setdefault((str(event["local_id"]), day), detail)
         return latest
     except Exception:
         logging.getLogger(__name__).warning("Evidencia del cubo no disponible para mall %s", mall)
@@ -204,7 +215,8 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
     cube = service.build_cube_response(frame, "DIA", metric, start, end, snapshot, dimension)
     covered = Counter(local for local, _ in present)
     missing = {i for i in included if covered[i] < len(days)}
-    events = load_events(db, mall, missing, start, end) if missing else {}
+    context = {}
+    events = load_events(db, mall, missing, start, end, context) if missing else {}
     by_name = {name: i for i, name in display.items()}
     trace = sales_trace.enabled()
     cube["legend"] = {**LEGEND, **TRACE_LEGEND} if trace else LEGEND
@@ -230,6 +242,7 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
         local = by_name[row["row_label"][2:] if dimension else row["local_nombre"]]
         row["local_id"] = local
         diagnostics = row["diagnostics"] = {}
+        last_sale = None
         for day, label in days.items():
             key = local, day
             if key not in present:
@@ -241,11 +254,22 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
                         detail = {"code": "DIF", "note": alerts[key]}
                 if trace and events is not None and not detail:
                     detail = sales_trace.deadline_status(calendars.get(local, {}).get(day), now)
-                diagnostics[label] = detail or {"code": "SH"}
+                detail = detail or {"code": "SH"}
+                if detail["code"] not in DISPLAY_CODES:
+                    if events is None:
+                        note = "No se pudo consultar el historial de integración."
+                    else:
+                        note = context.get(key, "")
+                        if not note and last_sale:
+                            note = f"La última venta anterior en el período consultado fue el {last_sale}."
+                    detail = dict(detail, context=note)
+                diagnostics[label] = detail
             elif row[label] == 0:
                 zeros[key] = diagnostics[label] = {
                     "note": "Saldo registrado en cero. Declaración de origen sin verificar."
                 }
+            if key in present:
+                last_sale = label
             if key in alerts and key in present:
                 detail = diagnostics.setdefault(label, {})
                 detail.update(warning="DIF", difference=alerts[key])
@@ -269,10 +293,12 @@ def display_cube(cube):
         for label, detail in original["diagnostics"].items():
             code = detail.get("code")
             if code in legend:
-                visible[label] = {field: detail[field] for field in ("code", "channel", "at") if field in detail}
+                visible[label] = {field: detail[field] for field in ("code", "channel", "at", "note") if field in detail}
             elif code:
                 # Missing dates use a zero placeholder in the pivot. Real zeros have no code.
                 row[label] = None
+                if detail.get("context"):
+                    visible[label] = {"note": detail["context"] + " Sin causa confirmada para esta fecha."}
             elif detail.get("note"):
                 visible[label] = {"note": detail["note"]}
     result = dict(cube, data=rows, legend=legend)

@@ -16,7 +16,7 @@ const diagnosticStyle = (code: string) => {
 };
 
 function DiagnosticValue({ value, explanation, code }: { value: string; explanation: string; code?: string }) {
-    const blank = value === '';
+    const fullCell = code === 'SD';
     const [position, setPosition] = useState<React.CSSProperties | null>(null);
     const show = (event: React.SyntheticEvent<HTMLSpanElement>) => {
         const rect = event.currentTarget.getBoundingClientRect();
@@ -43,8 +43,8 @@ function DiagnosticValue({ value, explanation, code }: { value: string; explanat
             onMouseEnter={show} onFocus={show} onClick={show} onBlur={() => setPosition(null)}
             onMouseLeave={() => setPosition(null)}
             onKeyDown={event => { if (event.key === 'Escape') setPosition(null); }}
-            className={blank ? 'absolute inset-0 cursor-help focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500' : `cursor-help rounded px-2 py-1 font-semibold ${code ? diagnosticStyle(code) : 'text-slate-700'}`}>
-            {value}
+            className={fullCell ? 'absolute inset-0 flex items-center justify-end px-4 cursor-help focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500' : `cursor-help rounded px-2 py-1 font-semibold ${code ? diagnosticStyle(code) : 'text-slate-700'}`}>
+            {fullCell ? <span className={`rounded px-2 py-1 font-semibold ${diagnosticStyle(code)}`}>{value}</span> : value}
             {position && createPortal(
                 <span role="tooltip" style={position}
                     className="pointer-events-none fixed z-50 rounded-lg bg-slate-900 p-3 text-xs text-white shadow-lg">
@@ -528,10 +528,10 @@ export const SalesCube: React.FC = () => {
                                         {cubeData.columns.map((col: string, cIdx: number) => {
                                             const val = row[col];
                                             const detail = row.diagnostics?.[col];
-                                            const code = detail?.code;
-                                            const blank = val == null && !!cubeData.legend && !!row.diagnostics;
-                                            const explanation = blank ? [
-                                                row.local_nombre || row.row_label, col, 'Sin ventas registradas.',
+                                            const missing = val == null && !!cubeData.legend && !!row.diagnostics;
+                                            const code = detail?.code || (missing ? 'SD' : undefined);
+                                            const explanation = missing ? [
+                                                row.local_nombre || row.row_label, col, code, 'Sin datos de ventas',
                                                 detail?.note || 'No hay evidencia suficiente para confirmar la causa de este día.'
                                             ].filter(Boolean).join(' · ') : detail && [
                                                 code, code && cubeData.legend[code], detail.note,
@@ -549,9 +549,7 @@ export const SalesCube: React.FC = () => {
                                                         ${isTotal ? 'bg-slate-50 font-bold text-indigo-700' : ''}
                                                     `}
                                                 >
-                                                    {isSticky ? val : blank ? (
-                                                        <DiagnosticValue value="" explanation={explanation} />
-                                                    ) : detail ? (
+                                                    {isSticky ? val : (detail || missing) ? (
                                                         <DiagnosticValue value={code || formatValue(val)} code={code} explanation={explanation} />
                                                     ) : (
                                                         <span className={isZero ? 'text-slate-300 font-light' : row.row_type === 'group' ? 'text-slate-800 font-bold' : 'text-slate-600 font-medium'}>

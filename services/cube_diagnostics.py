@@ -10,7 +10,7 @@ import pandas as pd
 LEGEND = {
     "ASD": "Archivo vacío o solo con encabezados",
     "SC": "Fallo de conexión documentado",
-    "SD": "Respuesta sin datos",
+    "SD": "Sin datos de ventas",
     "EC": "Error de procesamiento",
     "DUP": "Duplicados rechazados sin ventas registradas",
     "SH": "Histórico insuficiente para determinar la causa",
@@ -160,6 +160,8 @@ def load_events(db, mall, ids, start, end, context=None):
                         statuses[day] = "EC"
             for day, code in statuses.items():
                 detail = {"code": code, "channel": event.get("canal"), "at": event["fecha_hora"]}
+                if code == "SD":
+                    detail["note"] = "Se recibió una respuesta sin registros."
                 if named and code in ("ASD", "EC"):
                     detail["note"] = f"Fecha identificada por el archivo {event['archivo']}."
                 latest.setdefault((str(event["local_id"]), day), detail)
@@ -326,8 +328,12 @@ def display_cube(cube):
             elif code:
                 # Missing dates use a zero placeholder in the pivot. Real zeros have no code.
                 row[label] = None
-                if detail.get("context"):
-                    visible[label] = {"note": detail["context"] + " Sin causa confirmada para esta fecha."}
+                context = detail.get("context")
+                visible[label] = {
+                    "code": "SD",
+                    "note": (context + " Sin causa confirmada para esta fecha." if context else
+                             "No hay evidencia suficiente para confirmar la causa de este día."),
+                }
             elif detail.get("note"):
                 visible[label] = {"note": detail["note"]}
     result = dict(cube, data=rows, legend=legend)

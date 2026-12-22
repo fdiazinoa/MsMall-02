@@ -88,7 +88,8 @@ def test_excel(monkeypatch):
     ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
         DAY, DAY, "dia", "total_neto", "mall"))).active
     assert ws["B5"].value == ws["C7"].value == 12
-    assert ws["B6"].value is None and ws["B6"].comment is None
+    assert ws["B6"].value == "SD" and "Sin datos de ventas" in ws["B6"].comment.text
+    assert "DIF" not in ws["B6"].comment.text
 
 
 def test_trace_calendar_and_evidence_precedence(monkeypatch):
@@ -192,7 +193,8 @@ def test_reconciliation_excel(monkeypatch):
     assert ws["B5"].value == ws["C7"].value == 12
     assert ws["A3"].value is None
     assert ws["B5"].comment is None and ws["B5"].fill.patternType is None
-    assert ws["B6"].value is None and ws["B6"].comment is None
+    assert ws["B6"].value == "SD" and "Sin datos de ventas" in ws["B6"].comment.text
+    assert "DIF" not in ws["B6"].comment.text
     db.rpc.assert_called_once()
 
 
@@ -270,7 +272,9 @@ def test_six_causes_only_in_cube_and_excel(monkeypatch):
         assert cell.value == code and view["legend"][code] in cell.comment.text
         assert "DIF" not in cell.comment.text
     for i in range(8, 13):
-        assert ws.cell(5, i).value is None and ws.cell(5, i).comment is None
+        assert ws.cell(5, i).value == "SD"
+        assert "Sin datos de ventas" in ws.cell(5, i).comment.text
+        assert "DIF" not in ws.cell(5, i).comment.text
     assert ws["M5"].value == 0 and "DIF" not in ws["M5"].comment.text
 
 
@@ -318,7 +322,7 @@ def test_activity_is_not_a_business_date(monkeypatch):
     assert "renombrado" in b["diagnostics"]["01/12"]["note"]
     assert "PRIVATE_PATH" not in str(view)
     assert a["01/12"] is a["02/12"] is b["01/12"] is None
-    assert not any("code" in d for d in a["diagnostics"].values())
+    assert all(d["code"] == "SD" for d in a["diagnostics"].values())
 
 
 def test_previous_sale_is_only_context_for_blank(monkeypatch):
@@ -326,7 +330,8 @@ def test_previous_sale_is_only_context_for_blank(monkeypatch):
     view = diag.display_cube(cube(database({}), [dict(local_id="a", fecha=DAY, total_neto=10)]))
     a, b = view["data"]
     assert a["02/12"] is None and "01/12" in a["diagnostics"]["02/12"]["note"]
-    assert "02/12" not in b["diagnostics"]
+    assert b["diagnostics"]["02/12"]["code"] == "SD"
+    assert "No hay evidencia" in b["diagnostics"]["02/12"]["note"]
 
 
 def test_event_pages_bound_history_and_break_timestamp_ties():
@@ -384,4 +389,32 @@ def test_optional_history_unavailable(monkeypatch):
     db = database({})
     db.rpc.side_effect = RuntimeError("missing migration")
     view = diag.display_cube(cube(db, []))
-    assert all(r["01/12"] is None and not r["diagnostics"] for r in view["data"])
+    assert all(r["01/12"] is None and r["diagnostics"]["01/12"]["code"] == "SD" for r in view["data"])
+
+
+def test_sd_distinguishes_empty_response_from_missing_history(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    monkeypatch.setenv("SALES_CUBE_DIAGNOSTICS", "true")
+    db = database({"locales": STORES[:2], "logs_carga": [
+        dict(local_id="a", fecha_hora=DAY, canal="API", requested_start_date=DAY,
+             requested_end_date=DAY, reason="empty_response")
+    ]})
+    db.rpc.return_value.execute.return_value.data = {
+        "b": dict(previous_sale="2026-08-27", channel="MsExportador", receipt="2026-08-28")
+    }
+    internal = cube(db, [], end=DAY)
+    view = diag.display_cube(internal)
+    assert view["legend"]["SD"] == "Sin datos de ventas"
+    assert internal["data"][1]["diagnostics"]["01/12"]["code"] == "SH"
+    a, b = [row["diagnostics"]["01/12"] for row in view["data"]]
+    assert a["code"] == b["code"] == "SD"
+    assert a["channel"] == "API" and "respuesta sin registros" in a["note"]
+    assert "27/08/2026" in b["note"] and "respuesta" not in b["note"]
+    service = ExportService(db)
+    monkeypatch.setattr(service.local_custom_fields_service, "build_snapshot", lambda *a, **kw: SNAP)
+    monkeypatch.setattr("services.export_service.fetch_sales_cube_daily_aggregates", lambda *a, **kw: [])
+    ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
+        DAY, DAY, "dia", "total_neto", "mall"))).active
+    for cell, detail in ((ws["B5"], a), (ws["B6"], b)):
+        assert cell.value == "SD" and detail["note"] in cell.comment.text
+        assert "Sin datos de ventas" in cell.comment.text

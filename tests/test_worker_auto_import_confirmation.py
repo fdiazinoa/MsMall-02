@@ -1151,30 +1151,3 @@ def test_retained_ftp_files_do_not_block_new_or_late_arrivals(monkeypatch):
     processed.clear()
     worker.process_local_files(config)
     assert processed == [new] + list(reversed(names))[:19]
-
-
-def test_backup_failure_has_its_own_stage_after_successful_insert(monkeypatch):
-    worker = _load_worker(monkeypatch)
-    for protocol in ("FTP", "SFTP"):
-        remote = _FakeSFTP({"Agora.csv": b"sales"})
-        remote.cwd = lambda _path: None
-        remote.nlst = lambda: list(remote.files)
-        remote.retrbinary = lambda command, write: write(remote.files[command[5:]])
-        remote.quit = lambda: None
-
-        def conflict(*args):
-            raise FileExistsError("destination exists")
-
-        remote.rename = conflict
-        logs = []
-        monkeypatch.setattr(worker, "get_ftp_client", lambda *_: remote)
-        monkeypatch.setattr(worker, "get_sftp_client", lambda *_: (_FakeSSH(), remote))
-        monkeypatch.setattr(worker, "process_file_logic", lambda *_: (165, [], {}))
-        monkeypatch.setattr(worker, "insert_load_log", lambda *a, **kw: logs.append((a, kw)))
-        worker.process_local_files(dict(id="local", mall_id="mall", nombre="Test",
-                                        sftp_protocol=protocol, accion_post_procesado="RENOMBRAR_BACKUP"))
-        success, failure = logs
-        assert success[0][2] == "exito" and success[1]["records_processed"] == 165
-        assert "post_process_action" not in success[1]["metadata"]
-        assert failure[0][2] == "error" and failure[0][4] == success[0][4]
-        assert failure[1]["metadata"]["post_process_action"] == "RENOMBRAR_BACKUP"

@@ -17,7 +17,7 @@ SNAP = LocalCustomFieldSnapshot([], {"zone": {"label": "Zona"}}, {})
 def database(tables):
     def table(name):
         query = MagicMock()
-        for method in ("select", "eq", "in_", "order", "range", "or_"):
+        for method in ("select", "eq", "in_", "order", "range", "or_", "limit", "gte", "lt", "lte"):
             getattr(query, method).return_value = query
         query.execute.return_value.data = tables.get(name, [])
         return query
@@ -272,3 +272,76 @@ def test_six_causes_only_in_cube_and_excel(monkeypatch):
     for i in range(8, 13):
         assert ws.cell(5, i).value is None and ws.cell(5, i).comment is None
     assert ws["M5"].value == 0 and "DIF" not in ws["M5"].comment.text
+
+
+@pytest.mark.parametrize("store,channel,filename,day", [
+    ("f2e5b198-fee0-4829-8f71-a88c051b309e", "FTP", "agora_20261201 2200.txt", "01"),
+    ("479d55eb-df8f-4dc5-b85c-1704e68ae877", "FTP", "VENTASSPORTLINE06122026.csv", "06"),
+    ("5b01b376-ada8-44d3-bd26-dbe1d6a784a2", "FTP", "VENTASKIDS06122026.csv", "06"),
+    ("8d0fc5bf-f733-4ad5-b255-e96332b34812", "SFTP", "VENTASKICK06122026.csv", "06"),
+])
+def test_agora_historical_files(monkeypatch, store, channel, filename, day):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    mall = diag.cube_evidence.AGORA
+    event = dict(local_id=store, canal=channel, archivo=filename, fecha_hora="2027-01-01T12:00:00Z",
+                 estado="error", source="worker_auto_import", zero_data_reason="headers_only",
+                 records_processed=0, error_count=1)
+    db = database({"logs_carga": [event]})
+    key = store, "2026-12-" + day
+    result = diag.load_events(db, mall, {store}, DAY, "2026-12-22", {})
+    assert result[key]["code"] == "ASD" and filename in result[key]["note"]
+    assert diag.load_events(db, "other", {store}, DAY, "2026-12-22", {}) == {}
+    assert diag.load_events(db, mall, {store}, "2026-12-07", "2026-12-22", {}) == {}
+    for change in (dict(local_id="other"), dict(archivo="ERR_" + filename), dict(probe=True),
+                   dict(date_min=DAY), dict(requested_start_date=DAY), dict(records_processed=1),
+                   dict(archivo=filename.replace("20261201", "20260230").replace("06122026", "31022026"))):
+        assert diag.cube_evidence.filename_day(mall, dict(event, **change)) is None
+
+
+def test_activity_is_not_a_business_date(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    events = [
+        dict(local_id="a", canal="FTP", fecha_hora="2026-12-02T02:00:00Z", reason="no_new_file"),
+        dict(local_id="a", canal="FTP", fecha_hora="2026-12-02T15:00:00Z",
+             source="worker_auto_import", estado="error", processing_error_count=1,
+             requested_start_date="2026-12-02", requested_end_date="2026-12-02",
+             exception="550 Cannot create a file when that file already exists. PRIVATE_PATH"),
+        dict(local_id="b", canal="FTP", fecha_hora="2026-12-01T15:00:00Z",
+             post_process_action="RENOMBRAR_BACKUP", estado="error", processing_error_count=1,
+             requested_start_date=DAY, requested_end_date=DAY),
+    ]
+    db = database({"malls": [dict(timezone="America/Santo_Domingo")], "logs_carga": events})
+    view = diag.display_cube(cube(db, []))
+    a, b = view["data"]
+    assert "archivo nuevo" in a["diagnostics"]["01/12"]["note"]
+    assert "FTP 550" in a["diagnostics"]["02/12"]["note"]
+    assert "renombrado" in b["diagnostics"]["01/12"]["note"]
+    assert "PRIVATE_PATH" not in str(view)
+    assert a["01/12"] is a["02/12"] is b["01/12"] is None
+    assert not any("code" in d for d in a["diagnostics"].values())
+
+
+def test_previous_sale_is_only_context_for_blank(monkeypatch):
+    monkeypatch.setenv("SALES_CUBE_TRACE", "true")
+    view = diag.display_cube(cube(database({}), [dict(local_id="a", fecha=DAY, total_neto=10)]))
+    a, b = view["data"]
+    assert a["02/12"] is None and "01/12" in a["diagnostics"]["02/12"]["note"]
+    assert "02/12" not in b["diagnostics"]
+
+
+def test_event_pages_bound_history_and_break_timestamp_ties():
+    db = database({})
+    query = db.table("logs_carga")
+    db.table.side_effect = None
+    db.table.return_value = query
+    stamp = "2026-12-22T00:00:00+00:00"
+    first = {"fecha_hora": "2026-12-01T00:00:00+00:00", "id": "old"}
+    tied = [{"fecha_hora": stamp, "id": str(i)} for i in range(500, -1, -1)]
+    query.execute.side_effect = [MagicMock(data=rows) for rows in (
+        [first], tied[:1], tied[:500], tied[500:], [first]
+    )]
+    pages = list(diag._event_pages(db, "mall", {"a"}, "fecha_hora", "estado.eq.error"))
+    assert pages == [tied[:500], tied[500:], [first]]
+    assert "id.lt.1)" in query.or_.call_args_list[1].args[0]
+    assert query.gte.call_args_list[0].args == query.lt.call_args_list[-1].args
+    query.range.assert_not_called()

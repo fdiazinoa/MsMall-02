@@ -3707,7 +3707,6 @@ def process_local_files(config):
                         if stats.get("outside_period"):
                             processed_count += int(count > 0)
                             continue
-                        stats = dict(stats, post_process_action=post_action)
                         if post_action == "RENOMBRAR_BACKUP":
                             handle_post_process_sftp(
                                 sftp,
@@ -3875,7 +3874,6 @@ def process_local_files(config):
                         if stats.get("outside_period"):
                             processed_count += int(count > 0)
                             continue
-                        stats = dict(stats, post_process_action=post_action)
                         if post_action == "RENOMBRAR_BACKUP":
                             handle_post_process_ftp(
                                 ftp,

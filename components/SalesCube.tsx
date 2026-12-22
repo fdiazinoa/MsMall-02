@@ -16,7 +16,6 @@ const diagnosticStyle = (code: string) => {
 };
 
 function DiagnosticValue({ value, explanation, code }: { value: string; explanation: string; code?: string }) {
-    const blank = value === '';
     const [position, setPosition] = useState<React.CSSProperties | null>(null);
     const show = (event: React.SyntheticEvent<HTMLSpanElement>) => {
         const rect = event.currentTarget.getBoundingClientRect();
@@ -40,10 +39,10 @@ function DiagnosticValue({ value, explanation, code }: { value: string; explanat
 
     return (
         <span tabIndex={0} aria-label={explanation}
-            onMouseEnter={show} onFocus={show} onClick={show} onBlur={() => setPosition(null)}
+            onMouseEnter={show} onFocus={show} onBlur={() => setPosition(null)}
             onMouseLeave={() => setPosition(null)}
             onKeyDown={event => { if (event.key === 'Escape') setPosition(null); }}
-            className={blank ? 'absolute inset-0 cursor-help focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500' : `cursor-help rounded px-2 py-1 font-semibold ${code ? diagnosticStyle(code) : 'text-slate-700'}`}>
+            className={`cursor-help rounded px-2 py-1 font-semibold ${code ? diagnosticStyle(code) : 'text-slate-700'}`}>
             {value}
             {position && createPortal(
                 <span role="tooltip" style={position}
@@ -529,11 +528,7 @@ export const SalesCube: React.FC = () => {
                                             const val = row[col];
                                             const detail = row.diagnostics?.[col];
                                             const code = detail?.code;
-                                            const blank = val == null && !!cubeData.legend && !!row.diagnostics;
-                                            const explanation = blank ? [
-                                                row.local_nombre || row.row_label, col, 'Sin ventas registradas.',
-                                                detail?.note || 'No hay evidencia suficiente para confirmar la causa de este día.'
-                                            ].filter(Boolean).join(' · ') : detail && [
+                                            const explanation = detail && [
                                                 code, code && cubeData.legend[code], detail.note,
                                                 col, detail.channel, detail.at && new Date(detail.at).toLocaleString()
                                             ].filter(Boolean).join(' · ');
@@ -545,13 +540,11 @@ export const SalesCube: React.FC = () => {
                                                 <td
                                                     key={cIdx}
                                                     className={`p-4 text-sm border-b border-slate-50
-                                                        ${isSticky ? `sticky left-0 max-w-[40vw] whitespace-normal break-words ${row.row_type === 'group' ? 'bg-slate-50' : 'bg-white'} font-bold text-slate-700 z-10 border-r border-slate-100` : 'relative text-right whitespace-nowrap'}
+                                                        ${isSticky ? `sticky left-0 max-w-[40vw] whitespace-normal break-words ${row.row_type === 'group' ? 'bg-slate-50' : 'bg-white'} font-bold text-slate-700 z-10 border-r border-slate-100` : 'text-right whitespace-nowrap'}
                                                         ${isTotal ? 'bg-slate-50 font-bold text-indigo-700' : ''}
                                                     `}
                                                 >
-                                                    {isSticky ? val : blank ? (
-                                                        <DiagnosticValue value="" explanation={explanation} />
-                                                    ) : detail ? (
+                                                    {isSticky ? val : val == null && cubeData.legend ? null : detail ? (
                                                         <DiagnosticValue value={code || formatValue(val)} code={code} explanation={explanation} />
                                                     ) : (
                                                         <span className={isZero ? 'text-slate-300 font-light' : row.row_type === 'group' ? 'text-slate-800 font-bold' : 'text-slate-600 font-medium'}>

@@ -38,3 +38,10 @@ test('stored preferences tolerate corrupted data, missing storage, invalid and d
   context.localStorage.getItem = () => { throw new Error('blocked'); };
   assert.equal(readNavigationPreferences('x').favorites.length, 0);
 });
+
+test('integration monitor is an audit destination with monitor read access', () => {
+  const visible = a => visibleNavigation(a).some(item => item.id === 'integrations' && item.module === 'audit');
+  for (const role of ['isAuditor', 'isAdmin', 'isTic']) assert.ok(visible(access([], { [role]: true })));
+  assert.ok(visible(access(['monitor'])));
+  assert.equal(visible(access(['imports'])), false);
+});

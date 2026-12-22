@@ -1165,3 +1165,34 @@ export interface SecurityExporterWebserviceConfig {
   created_at?: string;
   updated_at?: string;
 }
+
+export interface IntegrationRow {
+  id: string;
+  name: string;
+  status: 'Recurrente' | 'Sin canal identificado' | 'Sin ventas recientes' | 'En revisión' | 'Operativa';
+  reason: string;
+  action: string;
+  channel: string;
+  configured: string;
+  registered: string | null;
+  last_sale: string | null;
+  last_event: string | null;
+  last_receipt: string | null;
+  gap: number | null;
+  cadence: number | null;
+  issue: string | null;
+  issue_channel: string | null;
+  last_issue: string | null;
+  incidents: number;
+  incident_days: number;
+  shared: number;
+  no_file: number;
+  duplicates: number;
+}
+
+export interface IntegrationSnapshot {
+  mall: string;
+  cutoff: string;
+  zone: string;
+  rows: IntegrationRow[];
+}

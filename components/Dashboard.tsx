@@ -22,6 +22,8 @@ import { ResendMessagingAdmin } from './ResendMessagingAdmin';
 import { SecurityTokenAdmin } from './SecurityTokenAdmin';
 import { CopilotSettings } from './CopilotSettings';
 
+const IntegrationMonitor = lazy(() => import('./IntegrationMonitor'));
+
 const PortalClientsManagement = lazy(() => import('./PortalClientsManagement').then(module => ({ default: module.PortalClientsManagement })));
 
 const ImportBackup = lazy(() => import('./ImportBackup').then(module => ({ default: module.ImportBackup })));
@@ -65,6 +67,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ activeTab, setActiveTab })
       return <ImportManager initialSection="ftp" />;
     case 'erp-webservice':
       return <ImportManager initialSection="webservice" onCloseWebserviceModal={() => setActiveTab('auto-import')} />;
+    case 'integrations':
+      return <IntegrationMonitor />;
     case 'monitor':
       return <LoadMonitor />;
     case 'financial':

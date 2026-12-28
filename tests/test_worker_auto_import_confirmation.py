@@ -4,6 +4,8 @@ import stat as stat_module
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 
 def _load_worker(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "")
@@ -1178,3 +1180,119 @@ def test_backup_failure_has_its_own_stage_after_successful_insert(monkeypatch):
         assert "post_process_action" not in success[1]["metadata"]
         assert failure[0][2] == "error" and failure[0][4] == success[0][4]
         assert failure[1]["metadata"]["post_process_action"] == "RENOMBRAR_BACKUP"
+
+
+def test_remote_pilot_prioritizes_unattempted_files_and_revisits_retained(monkeypatch):
+    from unittest.mock import MagicMock, call
+
+    worker = _load_worker(monkeypatch)
+    db = MagicMock()
+    query = db.table.return_value
+    for method in ("select", "eq", "order", "limit"):
+        getattr(query, method).return_value = query
+    monkeypatch.setattr(worker, "supabase", db)
+    monkeypatch.setenv("WORKER_REMOTE_PILOT_LOCAL_IDS", "another, pilot")
+    for protocol in ("FTP", "SFTP"):
+        config = {"id": "pilot", "mall_id": "mall", "sftp_protocol": protocol,
+                  "accion_post_procesado": "RENOMBRAR_BACKUP"}
+        names = [f"{i:03}.csv" for i in range(22)]
+        files = names[:] if protocol == "FTP" else [SimpleNamespace(filename=n) for n in names]
+        history = [{"archivo": n} for n in reversed(names[:20]) for _ in range(2)]
+        query.execute.return_value.data = history
+        first = worker._ftp_batch(files[:], config, None, 20)
+        assert first == files[20:] + files[:18]
+        query.eq.assert_has_calls([call("mall_id", "mall"), call("local_id", "pilot"),
+                                   call("canal", protocol), call("metadata->>source", "worker_auto_import")])
+        query.execute.return_value.data = [{"archivo": getattr(f, "filename", f)}
+                                           for f in reversed(first)] + history
+        assert worker._ftp_batch(files[:], config, None, 20)[:2] == files[18:20]
+        db.reset_mock()
+        assert worker._ftp_batch(files[:], dict(config, id="other"), None, 20) == files[:20]
+        assert worker._ftp_batch(files[:3], config, None, 20) == files[:3]
+        db.table.assert_not_called()
+        query.execute.side_effect = RuntimeError("offline")
+        assert worker._ftp_batch(files[:], config, None, 20) == files[:20]
+        query.execute.side_effect = None
+
+
+@pytest.mark.parametrize("protocol", ["FTP", "SFTP"])
+def test_remote_pilot_keeps_missing_invoices_until_correction(monkeypatch, protocol):
+    worker = _load_worker(monkeypatch)
+    monkeypatch.setenv("WORKER_REMOTE_PILOT_LOCAL_IDS", "pilot")
+    header = b"factura_numero,fecha_venta,total_bruto,total_impuestos,total_neto\n"
+    valid = b"A,2026-12-21,0,0,0\n"
+    missing = b" ,2026-12-21,100,18,82\n,2026-12-21,0,0,0\n"
+    logs = []
+    remote = _FakeSFTP({"sales.csv": header + missing})
+    remote.cwd = lambda path: None
+    remote.nlst = lambda: list(remote.files)
+    remote.retrbinary = lambda cmd, write: write(remote.files[cmd[5:]])
+    remote.quit = lambda: None
+    db = _FakeWorkerSupabase()
+    monkeypatch.setattr(worker, "supabase", db)
+    monkeypatch.setattr(worker, "get_ftp_client", lambda *a: remote)
+    monkeypatch.setattr(worker, "get_sftp_client", lambda *a: (_FakeSSH(), remote))
+    monkeypatch.setattr(worker, "insert_load_log", lambda *a, **kw: logs.append((a, kw)))
+    monkeypatch.setattr(worker, "run_local_risk_analysis_if_possible", lambda *a, **kw: None)
+    config = {"id": "pilot", "mall_id": "mall", "nombre": "Test", "sftp_protocol": protocol,
+              "accion_post_procesado": "RENOMBRAR_BACKUP"}
+    worker.process_local_files(config)
+    assert logs[-1][0][2] == "error" and not db.upsert_calls
+    assert logs[-1][1]["metadata"]["pending_invoice"] == 2
+    assert not remote.renames
+    remote.files["sales.csv"] = header + valid + missing
+    worker.process_local_files(config)
+    assert logs[-1][0][2] == "parcial" and logs[-1][1]["records_processed"] == 1
+    assert logs[-1][0][5][0]["tipo"] == "sin_factura"
+    worker.process_local_files(config)
+    assert logs[-1][1]["metadata"]["duplicate_skipped"] == 1
+    assert not remote.renames and len(db.tables["ventas"]) == 1
+    remote.files["sales.csv"] = header + valid + b"B,2026-12-21,100,18,82\nC,2026-12-21,0,0,0\n"
+    worker.process_local_files(config)
+    assert [row["factura_no"] for row in db.tables["ventas"]] == ["A", "B", "C"]
+    assert len(remote.renames) == 1
+
+
+def test_remote_pilot_rotates_beyond_bounded_history(monkeypatch):
+    from unittest.mock import MagicMock
+
+    worker = _load_worker(monkeypatch)
+    monkeypatch.setenv("WORKER_REMOTE_PILOT_LOCAL_IDS", "pilot")
+    config = {"id": "pilot", "mall_id": "mall", "sftp_protocol": "FTP"}
+    db = MagicMock()
+    query = db.table.return_value
+    for method in ("select", "eq", "order", "limit"):
+        getattr(query, method).return_value = query
+    monkeypatch.setattr(worker, "supabase", db)
+    files = [f"{i:04}.csv" for i in range(600)]
+    history = []
+    visited = set()
+    for _ in range(30):
+        query.execute.return_value.data = history[:500]
+        batch = worker._ftp_batch(files[:], config, None, 20)
+        visited.update(batch)
+        history = [{"archivo": n} for n in reversed(batch)] + history
+    assert visited == set(files)
+
+
+def test_remote_pilot_reserves_capacity_for_late_and_recent_files(monkeypatch):
+    from datetime import date
+    from unittest.mock import MagicMock
+
+    worker = _load_worker(monkeypatch)
+    monkeypatch.setenv("WORKER_REMOTE_PILOT_LOCAL_IDS", "pilot")
+    config = {"id": "pilot", "mall_id": "mall", "sftp_protocol": "FTP"}
+    db = MagicMock()
+    query = db.table.return_value
+    for method in ("select", "eq", "order", "limit"):
+        getattr(query, method).return_value = query
+    monkeypatch.setattr(worker, "supabase", db)
+    query.execute.return_value.data = [{"archivo": "repeat_28122026.txt"}]
+    late = ["unknown.txt", "bad_31112026.txt"] + [f"late_{d:02}082026.txt" for d in range(1, 25)]
+    fresh = [f"new_{d}122026.txt" for d in range(18, 28)]
+    batch = worker._ftp_batch(["repeat_28122026.txt"] + late + fresh, config, None, 20)
+    assert batch == fresh + late[:10]
+    assert worker._remote_filename_date("Ventas Castaner 20122026.txt") == date(2026, 12, 20)
+    assert worker._remote_filename_date("2026-12-27.csv") == date(2026, 12, 27)
+    assert worker._remote_filename_date("ventas_CC0041_20261226.csv") == date(2026, 12, 26)
+    assert worker._remote_filename_date("bad_31112026.txt") == date.min

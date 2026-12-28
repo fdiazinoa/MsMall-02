@@ -3690,6 +3690,7 @@ def process_local_files(config):
     remote_path = config.get("sftp_path", ".")
     file_type = config.get("file_type", "CSV")
     post_action = config.get("accion_post_procesado", "NINGUNA")
+    pilot_backup = post_action == "RENOMBRAR_BACKUP" and _remote_pilot_enabled(config)
     backup_prefix = config.get("prefijo_backup", "PR_")
     custom_backup_prefix = _normalize_prefix_value(backup_prefix)
     
@@ -3807,7 +3808,9 @@ def process_local_files(config):
                             processed_count += int(count > 0)
                             continue
                         stats = dict(stats, post_process_action=post_action)
-                        if post_action == "RENOMBRAR_BACKUP":
+                        if pilot_backup:
+                            _pilot_backup(sftp, filename, AUTO_SUCCESS_PREFIX, custom_backup_prefix, path=remote_path)
+                        elif post_action == "RENOMBRAR_BACKUP":
                             handle_post_process_sftp(
                                 sftp,
                                 remote_path,
@@ -3833,6 +3836,10 @@ def process_local_files(config):
                     processed_count += 1
                     
                 except Exception as fe:
+                    if pilot_backup and stats.get("post_process_action"):
+                        processed_count += 1
+                        _log_backup_failure(config, protocol, filename, batch_id, trace_period, fe)
+                        continue
                     logger.error(f"❌ Error crítico en archivo {filename}: {fe}")
                     insert_load_log(
                         config['nombre'], filename, "error", str(fe), batch_id, errors,
@@ -3846,6 +3853,12 @@ def process_local_files(config):
                     if not download_complete or _retain_remote_file(stats):
                         # A transfer failure says nothing about file validity. Keep
                         # its name so the next scheduled execution can retry it.
+                        continue
+                    if pilot_backup:
+                        try:
+                            _pilot_backup(sftp, filename, AUTO_ERROR_PREFIX, custom_backup_prefix, path=remote_path)
+                        except Exception:
+                            logger.exception("No se pudo respaldar el archivo rechazado %s", filename)
                         continue
                     try:
                         handle_post_process_sftp(
@@ -3973,7 +3986,9 @@ def process_local_files(config):
                             processed_count += int(count > 0)
                             continue
                         stats = dict(stats, post_process_action=post_action)
-                        if post_action == "RENOMBRAR_BACKUP":
+                        if pilot_backup:
+                            _pilot_backup(ftp, filename, AUTO_SUCCESS_PREFIX, custom_backup_prefix)
+                        elif post_action == "RENOMBRAR_BACKUP":
                             handle_post_process_ftp(
                                 ftp,
                                 filename,
@@ -3996,6 +4011,10 @@ def process_local_files(config):
                          
                     processed_count += 1
                 except Exception as fe:
+                    if pilot_backup and stats.get("post_process_action"):
+                        processed_count += 1
+                        _log_backup_failure(config, protocol, filename, batch_id, trace_period, fe)
+                        continue
                     logger.error(f"❌ Error crítico en archivo {filename}: {fe}")
                     insert_load_log(
                         config['nombre'], filename, "error", str(fe), batch_id, errors,
@@ -4008,6 +4027,12 @@ def process_local_files(config):
                     )
                     if not download_complete or _retain_remote_file(stats):
                         # Retry incomplete downloads on the next scheduled run.
+                        continue
+                    if pilot_backup:
+                        try:
+                            _pilot_backup(ftp, filename, AUTO_ERROR_PREFIX, custom_backup_prefix)
+                        except Exception:
+                            logger.exception("No se pudo respaldar el archivo rechazado %s", filename)
                         continue
                     try:
                         handle_post_process_ftp(
@@ -4026,6 +4051,43 @@ def process_local_files(config):
             
         finally:
             if 'ftp' in locals(): ftp.quit()
+
+def _log_backup_failure(config, protocol, filename, batch_id, trace_period, exc):
+    # Sales and duplicate counts are already recorded under the same batch.
+    insert_load_log(
+        config["nombre"], filename, "error", "No se confirmó el respaldo remoto.",
+        batch_id, [], mall_id=config["mall_id"], local_id=config["id"],
+        canal=protocol, records_processed=0, error_count=1,
+        metadata={**trace_period, "source": "worker_auto_import",
+                  "post_process_action": "RENOMBRAR_BACKUP", "exception": str(exc)},
+    )
+
+
+def _pilot_backup(client, filename, prefix, custom_prefix, *, path=None):
+    """Version remote backups. Never retry an ambiguous rename as an error file."""
+    if not filename or posixpath.basename(filename) != filename or "\\" in filename:
+        raise ValueError("Nombre de archivo remoto inválido")
+    # FTP RNTO can replace a destination. Use an unpredictable name even when
+    # the conventional name appears free. SFTP uses standard, non-POSIX rename.
+    marked = _build_marked_filename(filename, prefix, (custom_prefix,))
+    stem, ext = posixpath.splitext(marked)
+    for _ in range(3):
+        target = f"{stem}_{uuid.uuid4().hex}{ext}"
+        if len(target.encode("utf-8")) > 255:
+            target = f"{prefix}{uuid.uuid4().hex}{ext}"
+        entries = client.nlst() if path is None else [item.filename for item in client.listdir_attr(path)]
+        names = {posixpath.basename(entry) for entry in entries}
+        if filename not in names:
+            raise FileNotFoundError("El original ya no está disponible para respaldo")
+        if target.casefold() in {name.casefold() for name in names}:
+            continue
+        if path is None:
+            client.rename(filename, target)
+        else:
+            client.rename(posixpath.join(path, filename), posixpath.join(path, target))
+        return target
+    raise FileExistsError("No se encontró un nombre de respaldo disponible")
+
 
 def handle_post_process_sftp(sftp, path, filename, action, suffix, prefix="", strip_prefixes: Sequence[str] = ()):
     full_path = f"{path}/{filename}"

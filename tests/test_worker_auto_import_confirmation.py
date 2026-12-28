@@ -1296,3 +1296,69 @@ def test_remote_pilot_reserves_capacity_for_late_and_recent_files(monkeypatch):
     assert worker._remote_filename_date("2026-12-27.csv") == date(2026, 12, 27)
     assert worker._remote_filename_date("ventas_CC0041_20261226.csv") == date(2026, 12, 26)
     assert worker._remote_filename_date("bad_31112026.txt") == date.min
+
+
+@pytest.mark.parametrize("protocol", ["FTP", "SFTP"])
+def test_pilot_backup_keeps_existing_files_and_never_relabels_confirmed_sales(monkeypatch, protocol):
+    worker = _load_worker(monkeypatch)
+    monkeypatch.setenv("WORKER_REMOTE_PILOT_LOCAL_IDS", "pilot")
+    db = _FakeWorkerSupabase()
+    monkeypatch.setattr(worker, "supabase", db)
+    logs = []
+    monkeypatch.setattr(worker, "insert_load_log", lambda *a, **kw: logs.append((a, kw)))
+    monkeypatch.setattr(worker, "run_local_risk_analysis_if_possible", lambda *a, **kw: None)
+    config = {"id": "pilot", "mall_id": "mall", "nombre": "Test", "sftp_protocol": protocol,
+              "accion_post_procesado": "RENOMBRAR_BACKUP"}
+    payload = b"factura_numero,fecha_venta,total_bruto,total_impuestos,total_neto\nA,2026-12-21,100,18,82\n"
+    prior = {"PR_sales.csv": b"old", "ERR_sales.csv": b"rejected"}
+    remote = _FakeSFTP({**prior, "sales.csv": payload})
+    remote.cwd = lambda path: None
+    remote.nlst = lambda: list(remote.files)
+    remote.retrbinary = lambda cmd, write: write(remote.files[cmd[5:]])
+    remote.quit = lambda: None
+    monkeypatch.setattr(worker, "get_ftp_client", lambda *a: remote)
+    monkeypatch.setattr(worker, "get_sftp_client", lambda *a: (_FakeSSH(), remote))
+    rename = remote.rename
+    attempts = []
+
+    def denied(source, target):
+        attempts.append(target)
+        raise PermissionError("Failure")
+
+    remote.rename = denied
+    worker.process_local_files(config)
+    assert len(attempts) == 1 and "PR_sales_" in attempts[0]
+    assert remote.files == {**prior, "sales.csv": payload}
+    assert logs[-1][1]["metadata"]["post_process_action"] == "RENOMBRAR_BACKUP"
+    assert logs[-1][1]["error_count"] == 1 and logs[-1][1]["records_processed"] == 0
+    assert logs[-1][0][4] == logs[-2][0][4]
+    assert "duplicate_skipped" not in logs[-1][1]["metadata"]
+    remote.rename = rename
+    worker.process_local_files(config)
+    assert logs[-1][1]["metadata"]["duplicate_skipped"] == 1
+    assert logs[-1][1]["records_processed"] == 0
+    assert "sales.csv" not in remote.files
+    assert len(db.tables["ventas"]) == 1
+    assert remote.files[remote.renames[0][1]] == payload
+    remote.files["sales.csv"] = b""
+    worker.process_local_files(config)
+    assert remote.renames[-1][1].startswith("ERR_sales_")
+    assert all(remote.files[key] == value for key, value in prior.items())
+    assert len(remote.files) == 4
+    worker.process_local_files(config)
+    assert len(remote.renames) == 2 and len(db.tables["ventas"]) == 1
+
+
+def test_pilot_backup_checks_collision_and_fails_closed(monkeypatch):
+    worker = _load_worker(monkeypatch)
+    remote = _FakeSFTP({"sales.csv": b"new", "PR_sales_SAME.csv": b"old"})
+    remote.nlst = lambda: list(remote.files)
+    monkeypatch.setattr(worker.uuid, "uuid4", lambda: SimpleNamespace(hex="same"))
+    with pytest.raises(FileExistsError):
+        worker._pilot_backup(remote, "sales.csv", "PR_", "")
+    with pytest.raises(FileNotFoundError):
+        worker._pilot_backup(remote, "gone.csv", "PR_", "", path=".")
+    remote.nlst = lambda: (_ for _ in ()).throw(TimeoutError())
+    with pytest.raises(TimeoutError):
+        worker._pilot_backup(remote, "sales.csv", "PR_", "")
+    assert not remote.renames

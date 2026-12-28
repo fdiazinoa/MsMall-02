@@ -10,6 +10,8 @@ from calendar import monthrange
 from datetime import date, datetime, time as wall_time, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from httpx import HTTPError
+from postgrest.exceptions import APIError
 from supabase import create_client, Client, ClientOptions
 from services.supabase_http import SupabaseReadRetryClient
 from dotenv import load_dotenv
@@ -920,6 +922,7 @@ def process_file_logic(config, filename, content):
         file_type = config.get("file_type", "CSV").upper()
         mapping = config.get('mapping_config') or {}
         constants = config.get('constants_config') or config.get('constants') or {}
+        require_invoice = _remote_pilot_enabled(config)
         raw_records = []
 
         if not str(content or "").strip():
@@ -1079,6 +1082,12 @@ def process_file_logic(config, filename, content):
                     values = [value for value in values if value]
                     if values:
                         factura_no = separator.join(values)
+
+                if require_invoice and not str(factura_no or "").strip():
+                    stats["pending_invoice"] = stats.get("pending_invoice", 0) + 1
+                    detalles.append({"linea": line_no, "fecha": fecha_venta, "tipo": "sin_factura",
+                                     "error": "Fila pendiente por falta de factura o ID de documento."})
+                    continue
 
                 # Normalización Numérica
                 def clean_float(val):
@@ -3556,6 +3565,80 @@ def _prioritize_unseen_ftp_files(files, config):
         logger.warning("Historial FTP no disponible para %s. Se conserva el orden configurado.", config["id"])
 
 
+def _remote_pilot_enabled(config):
+    local_id = str(config.get("id") or "").strip()
+    enabled = os.getenv("WORKER_REMOTE_PILOT_LOCAL_IDS", "").split(",")
+    protocol = str(config.get("sftp_protocol") or "SFTP").strip().upper()
+    return bool(protocol in {"SFTP", "FTP"} and config.get("mall_id")
+                and local_id and local_id in {v.strip() for v in enabled})
+
+
+def _remote_filename_date(name):
+    # Ordering hint only. Accounting dates always come from the file contents.
+    match = re.search(r"(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})\.[^.]+$", name)
+    if not match:
+        return date.min
+    raw = match.group(1)
+    if "-" in raw:
+        fmt = "%Y-%m-%d"
+    else:
+        fmt = "%Y%m%d" if raw.startswith("20") and "01" <= raw[4:6] <= "12" else "%d%m%Y"
+    try:
+        return datetime.strptime(raw, fmt).date()
+    except ValueError:
+        return date.min
+
+
+def _prioritize_remote_attempts(files, config, limit):
+    """A failed backup or a retained file must not reserve a slot in every batch."""
+    protocol = str(config.get("sftp_protocol") or "SFTP").strip().upper()
+    try:
+        recent = (
+            supabase.table("logs_carga")
+            .select("archivo")
+            .eq("mall_id", config["mall_id"])
+            .eq("local_id", config["id"])
+            .eq("canal", protocol)
+            .eq("metadata->>source", "worker_auto_import")
+            .order("fecha_hora", desc=True)
+            .order("id", desc=True)
+            .limit(500)
+            .execute().data or []
+        )
+    except (APIError, HTTPError, OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Historial %s no disponible para %s (%s). Se conserva el orden configurado.",
+                       protocol, config["id"], type(exc).__name__)
+        return
+
+    # Include errors and partial attempts. A filename is never proof of identical content.
+    rank = {}
+    for row in recent:
+        if row.get("archivo"):
+            rank.setdefault(row["archivo"], len(recent) - len(rank))
+    # Rotate ties when a large directory can outlive the bounded history.
+    if len(recent) == 500:
+        last = recent[0].get("archivo")
+        for index, item in enumerate(files):
+            if getattr(item, "filename", item) == last:
+                files[:] = files[index + 1:] + files[:index + 1]
+                break
+    files.sort(key=lambda item: rank.get(getattr(item, "filename", item), 0))
+
+    # Give half the batch to fresh dated deliveries. Keep the other half in
+    # queue order for late arrivals, undated files and eventual corrections.
+    unseen = {}
+    for item in files:
+        name = getattr(item, "filename", item)
+        if name in rank:
+            break
+        day = _remote_filename_date(name)
+        if day != date.min:
+            unseen[name] = day
+    newest = set(sorted(unseen, key=unseen.get, reverse=True)[:limit // 2])
+    if newest:
+        files.sort(key=lambda item: getattr(item, "filename", item) not in newest)
+
+
 # Partially selected files stay in place. Resume the next bounded batch past
 # them so the same first 20 files cannot hide later sales on every worker run.
 _ftp_resume_names = {}
@@ -3564,13 +3647,32 @@ _ftp_resume_names = {}
 def _ftp_batch(files, config, period, limit):
     key = (config.get("mall_id"), config.get("id"))
     resume = _ftp_resume_names.pop(key, None)
-    if not period or len(files) <= limit:
+    if len(files) <= limit:
+        return files[:limit]
+    if not period:
+        if _remote_pilot_enabled(config):
+            _prioritize_remote_attempts(files, config, limit)
         return files[:limit]
     if resume:
         index = next((i for i, f in enumerate(files) if getattr(f, "filename", f) == resume), 0)
         files = files[index:] + files[:index]
     _ftp_resume_names[key] = getattr(files[limit], "filename", files[limit])
     return files[:limit]
+
+
+def _retain_remote_file(stats):
+    return bool(stats.get("outside_period") or stats.get("pending_invoice"))
+
+
+def _remote_outcome(count, errors, stats):
+    status, message, confirmed = _resolve_worker_processing_outcome(count, errors, stats)
+    if stats.get("outside_period"):
+        message += f" {stats['outside_period']} filas fuera del periodo."
+    if stats.get("pending_invoice"):
+        message += f" {stats['pending_invoice']} filas pendientes sin factura."
+    if _retain_remote_file(stats):
+        message += " Archivo conservado."
+    return status, message, confirmed
 
 
 def process_local_files(config):
@@ -3690,11 +3792,8 @@ def process_local_files(config):
                         process_file_logic(config, filename, content)
                     )
 
-                    estado, mensaje, insert_confirmed = _resolve_worker_processing_outcome(count, errors, stats)
-
-                    if stats.get("outside_period"):
-                        mensaje += f" {stats['outside_period']} filas fuera del periodo. Archivo conservado."
-                    if insert_confirmed or stats.get("outside_period"):
+                    estado, mensaje, insert_confirmed = _remote_outcome(count, errors, stats)
+                    if insert_confirmed or _retain_remote_file(stats):
                         insert_load_log(
                             config['nombre'], filename, estado, mensaje, batch_id, errors,
                             mall_id=config.get("mall_id"),
@@ -3704,7 +3803,7 @@ def process_local_files(config):
                             error_count=int((stats or {}).get("processing_error_count") or 0),
                             metadata={**trace_period, "source": "worker_auto_import", **(stats or {})},
                         )
-                        if stats.get("outside_period"):
+                        if _retain_remote_file(stats):
                             processed_count += int(count > 0)
                             continue
                         stats = dict(stats, post_process_action=post_action)
@@ -3744,7 +3843,7 @@ def process_local_files(config):
                         error_count=max(1, int((stats or {}).get("processing_error_count") or len(errors))),
                         metadata={**trace_period, "source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
                     )
-                    if not download_complete or stats.get("outside_period"):
+                    if not download_complete or _retain_remote_file(stats):
                         # A transfer failure says nothing about file validity. Keep
                         # its name so the next scheduled execution can retry it.
                         continue
@@ -3813,7 +3912,8 @@ def process_local_files(config):
             # so timestamped providers use the filename to prioritize snapshots.
             _sort_ftp_pending_files(pending_files, config)
             total_pending = len(pending_files)
-            if total_pending > MAX_FILES_PER_BATCH and not period and post_action == "NINGUNA":
+            if (total_pending > MAX_FILES_PER_BATCH and not period and post_action == "NINGUNA"
+                    and not _remote_pilot_enabled(config)):
                 _prioritize_unseen_ftp_files(pending_files, config)
 
             # 3. BATCHING
@@ -3858,11 +3958,8 @@ def process_local_files(config):
                         process_file_logic(config, filename, content)
                     )
 
-                    estado, mensaje, insert_confirmed = _resolve_worker_processing_outcome(count, errors, stats)
-
-                    if stats.get("outside_period"):
-                        mensaje += f" {stats['outside_period']} filas fuera del periodo. Archivo conservado."
-                    if insert_confirmed or stats.get("outside_period"):
+                    estado, mensaje, insert_confirmed = _remote_outcome(count, errors, stats)
+                    if insert_confirmed or _retain_remote_file(stats):
                         insert_load_log(
                             config['nombre'], filename, estado, mensaje, batch_id, errors,
                             mall_id=config.get("mall_id"),
@@ -3872,7 +3969,7 @@ def process_local_files(config):
                             error_count=int((stats or {}).get("processing_error_count") or 0),
                             metadata={**trace_period, "source": "worker_auto_import", **(stats or {})},
                         )
-                        if stats.get("outside_period"):
+                        if _retain_remote_file(stats):
                             processed_count += int(count > 0)
                             continue
                         stats = dict(stats, post_process_action=post_action)
@@ -3909,7 +4006,7 @@ def process_local_files(config):
                         error_count=max(1, int((stats or {}).get("processing_error_count") or len(errors))),
                         metadata={**trace_period, "source": "worker_auto_import", **(stats or {}), "exception": str(fe)},
                     )
-                    if not download_complete or stats.get("outside_period"):
+                    if not download_complete or _retain_remote_file(stats):
                         # Retry incomplete downloads on the next scheduled run.
                         continue
                     try:

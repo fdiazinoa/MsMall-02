@@ -209,7 +209,7 @@ def zero_notes(db, mall, keys, metric):
     return notes
 
 
-def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metric, start, end):
+def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metric, start, end, *, diagnostics=False):
     dates = pd.date_range(start, end)
     labels = dates.strftime("%d/%m").tolist()
     if len(set(labels)) != len(labels):
@@ -240,16 +240,40 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
     if len(labels[0]) > 5:
         frame.attrs["day_format"] = "%d/%m/%Y"
     cube = service.build_cube_response(frame, "DIA", metric, start, end, snapshot, dimension)
+    by_name = {name: i for i, name in display.items()}
+    reconciliation = None
+    if sales_reconciliation.enabled() and (diagnostics or enabled("DIA")):
+        reconciliation = sales_reconciliation.inspect_days(db, mall, included, start, end, sales)
+
+    if not diagnostics:
+        # The pivot fills missing days with zero. Only actual sales can confirm a zero.
+        group_days = set()
+        for row in reversed(cube["data"]):
+            # Group headers precede their stores, so visit the stores first.
+            if row.get("row_type") == "group":
+                for label in days.values():
+                    if label not in group_days:
+                        row[label] = None
+                group_days.clear()
+                continue
+            local = by_name[row["row_label"][2:] if dimension else row["local_nombre"]]
+            row["local_id"] = local
+            for day, label in days.items():
+                if (local, day) not in present:
+                    row[label] = None
+                else:
+                    group_days.add(label)
+        return cube
+
     covered = Counter(local for local, _ in present)
     missing = {i for i in included if covered[i] < len(days)}
     context = {}
     events = load_events(db, mall, missing, start, end, context) if missing else {}
-    by_name = {name: i for i, name in display.items()}
     trace = sales_trace.enabled()
     cube["legend"] = {**LEGEND, **TRACE_LEGEND} if trace else LEGEND
     alerts = {}
     if sales_reconciliation.enabled():
-        result = sales_reconciliation.inspect_days(db, mall, included, start, end, sales)
+        result = reconciliation
         if result is None:
             cube["reconciliation"] = "Conciliación no disponible. Importes sin verificar."
         else:
@@ -307,35 +331,3 @@ def daily_cube(db, service, mall, stores, ids, sales, snapshot, dimension, metri
     for key, note in zero_notes(db, mall, {k: present[k] for k in zeros}, metric).items():
         zeros[key]["note"] = note
     return cube
-
-
-def display_cube(cube):
-    """Project the internal daily diagnostics onto the shared web and Excel view."""
-    if "legend" not in cube:
-        return cube
-    legend = {code: cube["legend"][code] for code in DISPLAY_CODES if code in cube["legend"]}
-    rows = []
-    for original in cube["data"]:
-        row = original.copy()
-        rows.append(row)
-        if "diagnostics" not in row:
-            continue
-        visible = row["diagnostics"] = {}
-        for label, detail in original["diagnostics"].items():
-            code = detail.get("code")
-            if code in legend:
-                visible[label] = {field: detail[field] for field in ("code", "channel", "at", "note") if field in detail}
-            elif code:
-                # Missing dates use a zero placeholder in the pivot. Real zeros have no code.
-                row[label] = None
-                context = detail.get("context")
-                visible[label] = {
-                    "code": "SD",
-                    "note": (context + " Sin causa confirmada para esta fecha." if context else
-                             "No hay evidencia suficiente para confirmar la causa de este día."),
-                }
-            elif detail.get("note"):
-                visible[label] = {"note": detail["note"]}
-    result = dict(cube, data=rows, legend=legend)
-    result.pop("reconciliation", None)
-    return result

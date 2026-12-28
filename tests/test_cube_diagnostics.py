@@ -42,9 +42,9 @@ def test_requires_commercial_day(detail, code):
         assert diag.classify(dict(detail, fecha_hora=DAY)) is None
 
 
-def cube(db, sales, metric="total_neto", dimension=None, end="2026-12-02"):
+def cube(db, sales, metric="total_neto", dimension=None, end="2026-12-02", diagnostics=True):
     return diag.daily_cube(db, LocalCustomFieldsService(db, None), "mall", STORES,
-                           ["a", "b", "c"], sales, SNAP, dimension, metric, DAY, end)
+                           ["a", "b", "c"], sales, SNAP, dimension, metric, DAY, end, diagnostics=diagnostics)
 
 
 def test_filters_empty_solved_and_counts():
@@ -88,8 +88,7 @@ def test_excel(monkeypatch):
     ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
         DAY, DAY, "dia", "total_neto", "mall"))).active
     assert ws["B5"].value == ws["C7"].value == 12
-    assert ws["B6"].value == "SD" and "Sin datos de ventas" in ws["B6"].comment.text
-    assert "DIF" not in ws["B6"].comment.text
+    assert ws["B6"].value is None and ws["B6"].comment is None
 
 
 def test_trace_calendar_and_evidence_precedence(monkeypatch):
@@ -193,8 +192,7 @@ def test_reconciliation_excel(monkeypatch):
     assert ws["B5"].value == ws["C7"].value == 12
     assert ws["A3"].value is None
     assert ws["B5"].comment is None and ws["B5"].fill.patternType is None
-    assert ws["B6"].value == "SD" and "Sin datos de ventas" in ws["B6"].comment.text
-    assert "DIF" not in ws["B6"].comment.text
+    assert ws["B6"].value is None and ws["B6"].comment is None
     db.rpc.assert_called_once()
 
 
@@ -238,7 +236,7 @@ def test_integrity_failing_week_never_compares_partial_totals(monkeypatch):
     assert result["grand_totals"]["TOTAL_FILA"] == 10
 
 
-def test_six_causes_only_in_cube_and_excel(monkeypatch):
+def test_all_causes_are_blank_in_cube_and_excel(monkeypatch):
     for flag in ("DIAGNOSTICS", "TRACE", "RECONCILIATION"):
         monkeypatch.setenv("SALES_CUBE_" + flag, "true")
     visible = ["ASD", "SC", "SD", "EC", "FE", "FD"]
@@ -253,29 +251,32 @@ def test_six_causes_only_in_cube_and_excel(monkeypatch):
     ]
     sales = [dict(local_id="a", fecha="2026-12-12", total_neto=0, total_bruto=0, total_impuestos=0)]
     internal = cube(db, sales, end="2026-12-12")
-    view = diag.display_cube(internal)
-    assert list(view["legend"]) == visible
-    assert "reconciliation" not in view
-    row = view["data"][0]
     assert internal["data"][0]["diagnostics"]["01/12"]["warning"] == "DIF"
-    assert [row["diagnostics"][f"{i:02d}/12"] for i in range(1, 7)] == [{"code": c} for c in visible]
-    assert all(row[f"{i:02d}/12"] is None for i in range(7, 12))
-    assert row["12/12"] == 0 and set(row["diagnostics"]["12/12"]) == {"note"}
+    monkeypatch.setattr(diag, "load_events", lambda *args: pytest.fail("unexpected history query"))
+    view = cube(db, sales, end="2026-12-12", diagnostics=False)
+    assert "legend" not in view and "reconciliation" not in view
+    row = view["data"][0]
+    assert "diagnostics" not in row
+    assert all(row[f"{i:02d}/12"] is None for i in range(1, 12))
+    assert row["12/12"] == 0
     assert view["grand_totals"] == internal["grand_totals"]
     service = ExportService(db)
     monkeypatch.setattr(service.local_custom_fields_service, "build_snapshot", lambda *a, **kw: SNAP)
     monkeypatch.setattr("services.export_service.fetch_sales_cube_daily_aggregates", lambda *a, **kw: sales)
     ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
         DAY, "2026-12-12", "dia", "total_neto", "mall"))).active
-    for i, code in enumerate(visible, 2):
-        cell = ws.cell(5, i)
-        assert cell.value == code and view["legend"][code] in cell.comment.text
-        assert "DIF" not in cell.comment.text
-    for i in range(8, 13):
-        assert ws.cell(5, i).value == "SD"
-        assert "Sin datos de ventas" in ws.cell(5, i).comment.text
-        assert "DIF" not in ws.cell(5, i).comment.text
-    assert ws["M5"].value == 0 and "DIF" not in ws["M5"].comment.text
+    assert all(ws.cell(5, i).value is None for i in range(2, 13))
+    assert all(cell.comment is None for row in ws for cell in row)
+    assert ws["M5"].value == 0
+
+
+def test_grouped_daily_amounts_preserve_zero_without_placeholder_sales():
+    sales = [dict(local_id="a", fecha=DAY, total_neto=0, transacciones=1),
+             dict(local_id="b", fecha=DAY, total_neto=0, transacciones=0)]
+    group, a, b = cube(database({}), sales, dimension="zone", diagnostics=False)["data"]
+    assert group["01/12"] == a["01/12"] == 0
+    assert b["01/12"] is None
+    assert group["02/12"] is a["02/12"] is b["02/12"] is None
 
 
 @pytest.mark.parametrize("store,channel,filename,day", [
@@ -315,23 +316,21 @@ def test_activity_is_not_a_business_date(monkeypatch):
              requested_start_date=DAY, requested_end_date=DAY),
     ]
     db = database({"malls": [dict(timezone="America/Santo_Domingo")], "logs_carga": events})
-    view = diag.display_cube(cube(db, []))
+    view = cube(db, [])
     a, b = view["data"]
-    assert "archivo nuevo" in a["diagnostics"]["01/12"]["note"]
-    assert "FTP 550" in a["diagnostics"]["02/12"]["note"]
-    assert "renombrado" in b["diagnostics"]["01/12"]["note"]
+    assert "archivo nuevo" in a["diagnostics"]["01/12"]["context"]
+    assert "FTP 550" in a["diagnostics"]["02/12"]["context"]
+    assert "renombrado" in b["diagnostics"]["01/12"]["context"]
     assert "PRIVATE_PATH" not in str(view)
-    assert a["01/12"] is a["02/12"] is b["01/12"] is None
-    assert all(d["code"] == "SD" for d in a["diagnostics"].values())
+    assert all(d["code"] == "SH" for d in a["diagnostics"].values())
 
 
 def test_previous_sale_is_only_context_for_blank(monkeypatch):
     monkeypatch.setenv("SALES_CUBE_TRACE", "true")
-    view = diag.display_cube(cube(database({}), [dict(local_id="a", fecha=DAY, total_neto=10)]))
+    view = cube(database({}), [dict(local_id="a", fecha=DAY, total_neto=10)])
     a, b = view["data"]
-    assert a["02/12"] is None and "01/12" in a["diagnostics"]["02/12"]["note"]
-    assert b["diagnostics"]["02/12"]["code"] == "SD"
-    assert "No hay evidencia" in b["diagnostics"]["02/12"]["note"]
+    assert "01/12" in a["diagnostics"]["02/12"]["context"]
+    assert b["diagnostics"]["02/12"]["code"] == "SH"
 
 
 def test_event_pages_bound_history_and_break_timestamp_ties():
@@ -361,14 +360,13 @@ def test_history_only_fills_unexplained_blanks(monkeypatch):
     db.rpc.return_value.execute.return_value.data = {
         "b": dict(previous_sale="2026-08-27", channel="MsExportador", receipt="2026-08-28")
     }
-    view = diag.display_cube(cube(db, [dict(local_id="a", fecha=DAY, total_neto=0)]))
+    view = cube(db, [dict(local_id="a", fecha=DAY, total_neto=0)])
     db.rpc.assert_called_once_with("sales_cube_history", dict(
         p_mall="mall", p_locals=["b"], p_start=DAY, p_end="2026-12-02"))
     a, b = view["data"]
-    assert a["01/12"] == 0 and "01/12" in a["diagnostics"]["02/12"]["note"]
+    assert a["01/12"] == 0 and "01/12" in a["diagnostics"]["02/12"]["context"]
     assert b["diagnostics"]["01/12"]["code"] == "ASD"
-    assert b["02/12"] is None and list(view["legend"]) == list(diag.DISPLAY_CODES)
-    note = b["diagnostics"]["02/12"]["note"]
+    note = b["diagnostics"]["02/12"]["context"]
     assert "27/08/2026" in note and "28/08/2026" in note and "MsExportador" in note
 
 
@@ -388,8 +386,8 @@ def test_optional_history_unavailable(monkeypatch):
     monkeypatch.setenv("SALES_CUBE_TRACE", "true")
     db = database({})
     db.rpc.side_effect = RuntimeError("missing migration")
-    view = diag.display_cube(cube(db, []))
-    assert all(r["01/12"] is None and r["diagnostics"]["01/12"]["code"] == "SD" for r in view["data"])
+    view = cube(db, [])
+    assert all(r["diagnostics"]["01/12"]["code"] == "SH" for r in view["data"])
 
 
 def test_sd_distinguishes_empty_response_from_missing_history(monkeypatch):
@@ -403,18 +401,14 @@ def test_sd_distinguishes_empty_response_from_missing_history(monkeypatch):
         "b": dict(previous_sale="2026-08-27", channel="MsExportador", receipt="2026-08-28")
     }
     internal = cube(db, [], end=DAY)
-    view = diag.display_cube(internal)
-    assert view["legend"]["SD"] == "Sin datos de ventas"
-    assert internal["data"][1]["diagnostics"]["01/12"]["code"] == "SH"
-    a, b = [row["diagnostics"]["01/12"] for row in view["data"]]
-    assert a["code"] == b["code"] == "SD"
+    a, b = [row["diagnostics"]["01/12"] for row in internal["data"]]
+    assert a["code"] == "SD" and b["code"] == "SH"
     assert a["channel"] == "API" and "respuesta sin registros" in a["note"]
-    assert "27/08/2026" in b["note"] and "respuesta" not in b["note"]
+    assert "27/08/2026" in b["context"]
     service = ExportService(db)
     monkeypatch.setattr(service.local_custom_fields_service, "build_snapshot", lambda *a, **kw: SNAP)
     monkeypatch.setattr("services.export_service.fetch_sales_cube_daily_aggregates", lambda *a, **kw: [])
     ws = load_workbook(asyncio.run(service.generate_sales_cube_excel(
         DAY, DAY, "dia", "total_neto", "mall"))).active
-    for cell, detail in ((ws["B5"], a), (ws["B6"], b)):
-        assert cell.value == "SD" and detail["note"] in cell.comment.text
-        assert "Sin datos de ventas" in cell.comment.text
+    for cell in (ws["B5"], ws["B6"]):
+        assert cell.value is None and cell.comment is None

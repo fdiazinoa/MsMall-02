@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import pandas as pd
 from openpyxl import Workbook
-from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Alignment
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -628,8 +627,8 @@ class ExportService:
         custom_filters: Optional[Dict[str, Any]] = None,
     ) -> io.BytesIO:
         # Same logic as get_sales_cube in main.py but exporting
-        diagnose = mall_id and cube_diagnostics.enabled(agrupacion)
-        stores_query = self.supabase.table("locales").select(cube_diagnostics.store_columns(diagnose))
+        daily = mall_id and agrupacion.upper() == "DIA"
+        stores_query = self.supabase.table("locales").select("id,nombre,activo" if daily else "id, nombre")
         if mall_id:
             stores_query = stores_query.eq("mall_id", mall_id)
         if local_id:
@@ -675,15 +674,14 @@ class ExportService:
         ws['A2'] = f"Agrupación: {agrupacion} | Métrica: {metrica}"
         ws['A1'].font = Font(size=14, bold=True)
         
-        if not sales and not diagnose:
+        if not sales and not daily:
             ws['A4'] = "No data found"
         else:
-            if diagnose:
+            if daily:
                 cube = cube_diagnostics.daily_cube(
                     self.supabase, self.local_custom_fields_service, mall_id, stores, local_ids,
                     sales, snapshot, custom_dimension_key, metrica, fecha_inicio, fecha_fin,
                 )
-                cube = cube_diagnostics.display_cube(cube)
             else:
                 df = pd.DataFrame(sales)
                 df['local_id'] = df['local_id'].astype(str)
@@ -738,19 +736,10 @@ class ExportService:
                 for col_idx, col_name in enumerate(columns, start=1):
                     value = _coerce_excel_value(row.get(col_name))
                     cell = ws.cell(row=row_idx, column=col_idx, value=value)
-                    detail = row.get("diagnostics", {}).get(col_name)
-                    if detail:
-                        code = detail.get("code")
-                        if code:
-                            cell.value = code
-                        cell.comment = Comment(" · ".join(filter(None, [
-                            code, cube["legend"].get(code), detail.get("note"),
-                            detail.get("channel"), detail.get("at"),
-                        ])), "MsMall")
                     if col_idx == 1:
                         cell.font = Font(bold=True)
                     else:
-                        if not diagnose and value in (None, ""):
+                        if not daily and value in (None, ""):
                             cell.value = 0
                         cell.number_format = number_format
                         cell.alignment = Alignment(horizontal='right')
